@@ -50,11 +50,30 @@ void sq_sleep_ms(int ms)
 #endif
 }
 
+#ifdef _WIN32
+#define SQ_RETRY_MS 3000   /* how long Windows may keep a file busy */
+
+/* Windows refuses to replace, delete or open a file for a short moment while
+ * another window reads it, while it is being deleted, or while an antivirus
+ * scans it. These errors are worth waiting for; Linux never reports them. */
+static int win_busy(DWORD e)
+{
+    return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ||
+           e == ERROR_LOCK_VIOLATION;
+}
+#endif
+
 int sq_rename_replace(const char *from, const char *to)
 {
 #ifdef _WIN32
-    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-           ? 0 : -1;
+    int waited = 0;
+    for (;;) {
+        if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return 0;
+        if (!win_busy(GetLastError()) || waited >= SQ_RETRY_MS) return -1;
+        Sleep(waited < 50 ? 1 : 10);
+        waited += waited < 50 ? 1 : 10;
+    }
 #else
     return rename(from, to);
 #endif
@@ -63,9 +82,32 @@ int sq_rename_replace(const char *from, const char *to)
 int sq_create_exclusive(const char *path)
 {
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    if (fd < 0) return errno == EEXIST ? 1 : -1;
+    if (fd < 0) {
+        if (errno == EEXIST) return 1;
+#ifdef _WIN32
+        /* the previous lock file is still being deleted: busy, not an error */
+        if (errno == EACCES) return 1;
+#endif
+        return -1;
+    }
     close(fd);
     return 0;
+}
+
+FILE *sq_fopen_read(const char *path)
+{
+#ifdef _WIN32
+    int waited = 0;
+    for (;;) {
+        FILE *fp = fopen(path, "r");
+        if (fp != NULL || errno != EACCES || waited >= SQ_RETRY_MS) return fp;
+        Sleep(waited < 50 ? 1 : 10);
+        waited += waited < 50 ? 1 : 10;
+        errno = EACCES;
+    }
+#else
+    return fopen(path, "r");
+#endif
 }
 
 long sq_file_age(const char *path)

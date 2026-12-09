@@ -79,6 +79,11 @@ jobs:
           for t in queue db fileio auth; do
             ./wintests/test_$t.exe || exit 1
           done
+          # the multi-thread data-file test again, to catch timing problems
+          for i in $(seq 2 10); do
+            ./wintests/test_db.exe > db_run.txt 2>&1 || { cat db_run.txt; exit 1; }
+          done
+          echo "test_db passed 10 times"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <pthread.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,7 +110,7 @@ static int read_header(FILE *fp, unsigned long *gen, int64_t next[3])
 /* Generation recorded in the file, or 0 if it cannot be read. */
 static unsigned long file_generation(const Db *db)
 {
-    FILE *fp = fopen(db->path, "r");
+    FILE *fp = sq_fopen_read(db->path);
     unsigned long g = 0;
     if (fp == NULL) return 0;
     if (read_header(fp, &g, NULL) != 0) g = 0;
@@ -167,7 +168,8 @@ static int parse_record(Db *db, char *line)
     return 0;
 }
 
-/* Loads the whole file into memory. A missing file = empty data set. */
+/* Loads the whole file into memory. A missing file = empty data set; any
+ * other read error keeps the data already in memory. */
 static sq_err load(Db *db)
 {
     FILE *fp;
@@ -175,9 +177,13 @@ static sq_err load(Db *db)
     int64_t next[3];
     int lineno = 1;
 
+    fp = sq_fopen_read(db->path);
+    if (fp == NULL) {
+        if (errno != ENOENT) return SQ_ERR_INTERNAL;
+        clear_data(db);
+        return SQ_OK;
+    }
     clear_data(db);
-    fp = fopen(db->path, "r");
-    if (fp == NULL) return SQ_OK;
     if (read_header(fp, &db->generation, next) != 0) {
         fprintf(stderr, "db: %s is not a SmartQueue data file\n", db->path);
         fclose(fp);

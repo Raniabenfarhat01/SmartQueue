@@ -18,6 +18,9 @@ int sq_rename_replace(const char *from, const char *to);
 int sq_create_exclusive(const char *path);
 /* Age of a file in seconds, or -1 if it does not exist. */
 long sq_file_age(const char *path);
+/* fopen(path, "r"), waiting while Windows keeps the file busy.
+ * On failure errno is ENOENT when the file does not exist. */
+FILE *sq_fopen_read(const char *path);
 /* 1 if files can be created in `dir`. */
 int sq_dir_writable(const char *dir);
 /* 1 if `path` is an existing directory. */

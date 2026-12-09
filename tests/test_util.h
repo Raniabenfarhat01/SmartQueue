@@ -9,7 +9,7 @@
 #include <process.h>
 #include <stdlib.h>
 #include <string.h>
-static int sq_test_setenv(const char *name, const char *value)
+static inline int sq_test_setenv(const char *name, const char *value)
 {
     size_t len = strlen(name) + strlen(value) + 2;
     char *kv = malloc(len);                 /* kept by _putenv */

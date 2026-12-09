@@ -1,10 +1,13 @@
 build/
 build-asan/
+build-win/
 smartqueue
+smartqueue.exe
 smartqueue-asan
 *.db
-*.db-wal
-*.db-shm
-__pycache__/
+*.db.tmp
+*.db.lock
 *.log
 smartqueue.conf
+export_*.csv
+dist/

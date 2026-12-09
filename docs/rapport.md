@@ -1,63 +1,82 @@
-# SmartQueue Online (Version 2) — Rapport technique
+# SmartQueue (Version 3, C + raylib) — Rapport technique
 
 ## 1. Objectif
 
-La version 1 était une application Raylib mono-poste qui enregistrait la file
-dans un fichier texte. La version 2 conserve toute la logique en C mais la
-rend accessible par le web : chaque client suit son ticket depuis son
-téléphone, chaque service gère sa propre file depuis un navigateur, et les
-données sont stockées dans SQLite.
+La version 2 exposait la logique C à travers un serveur web (CivetWeb,
+SQLite, libsodium) et des pages HTML/CSS/JavaScript. Le module impose une
+application **en C pur avec des bibliothèques C** : la version 3 garde toute
+la logique métier en C et remplace le serveur et les pages web par une
+**application de bureau raylib**. SQLite et libsodium sont remplacés par du
+code C du projet : un fichier de données texte (`db.c`) et le hachage
+PBKDF2-HMAC-SHA256 (`sha256.c`). La seule bibliothèque externe est
+**raylib 5.5** (fournie dans `lib/`).
+
+Le panneau « Connexion » de la version 2 ne fonctionnait pas chez
+l'utilisateur. Le code de connexion lui-même (`auth.c`, `routes.c`,
+`app.js`) ne comportait pas d'erreur évidente : la connexion dépendait du
+cookie de session, de HTTPS (`COOKIE_SECURE=1` dans l'image Docker) et des
+bibliothèques de développement SQLite/libsodium à installer. Dans la version
+3, il n'y a plus de serveur, de cookie, ni de dépendance à installer :
+l'écran de connexion appelle directement `auth_login()`.
 
 ## 2. Architecture
 
 ```
- Navigateur (login.html / client.html / service.html + app.js)
-        │ HTTPS (Caddy ou hébergeur)      │ WSS /ws
-        ▼                                 ▼
- ┌──────────────────────── smartqueue (C99) ────────────────────────┐
- │ main.c     configuration (fichier + variables d'environnement),   │
- │            démarrage CivetWeb, arrêt propre sur SIGINT/SIGTERM    │
- │ routes.c   API JSON /api/... : lecture bornée du corps, cJSON,    │
- │            codes HTTP, cookie de session                          │
- │ auth.c     comptes, Argon2id, sessions, limitation des tentatives │
- │ notify.c   WebSocket : connexions par utilisateur, envoi des      │
- │            mises à jour et des alertes                            │
- │ service.c  règles métier : rôles, propriété, workflow du guichet  │
- │ queue.c    file FIFO en liste chaînée + calculs (position,     ┐  │
- │            attente, alertes)                                   │  │
- │ avl.c      arbre AVL (alertes déjà envoyées par ticket)        │ purs
- │ search.c   recherche linéaire, dichotomique, par sous-chaîne   │  │
- │ ticket.c   statuts et machine à états                          ┘  │
- │ fileio.c   fichier de configuration, journal, export CSV          │
- │ db.c       SQLite, requêtes préparées, transactions               │
- └───────────────────────────────────────────────────────────────────┘
+ ┌──────────────────────── smartqueue (C99 + raylib) ─────────────────────┐
+ │ main.c     configuration (fichier + variables d'environnement),        │
+ │            ouverture du fichier de données et du journal               │
+ │ gui.c      écrans : connexion / inscription, client, tableau de bord   │
+ │ ui.c       boutons, champs de saisie, défilement, polices, et pilote   │
+ │            de tests de l'interface (scénarios SQ_UI_SCRIPT)            │
+ │ auth.c     comptes, PBKDF2-HMAC-SHA256, limitation des tentatives      │
+ │ sha256.c   SHA-256, HMAC, PBKDF2, aléa système, comparaison constante  │
+ │ service.c  règles métier : rôles, propriété, workflow du guichet       │
+ │ queue.c    file FIFO en liste chaînée + calculs (position,       ┐     │
+ │            attente, alertes)                                     │     │
+ │ avl.c      arbre AVL (alertes déjà affichées par ticket)         │ purs│
+ │ search.c   recherche linéaire, dichotomique, par sous-chaîne     │     │
+ │ ticket.c   statuts et machine à états                            ┘     │
+ │ fileio.c   fichier de configuration, journal, export CSV               │
+ │ db.c       fichier de données texte, écriture atomique, verrou         │
+ │ compat.c   différences Linux / Windows                                 │
+ └────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Choix principaux
 
 | Choix | Raison |
 |---|---|
-| **CivetWeb** (vendu dans `third_party/`) | serveur HTTP + WebSocket en un seul fichier C, multithread, sans dépendance externe |
-| **cJSON** | parseur JSON C minimal et éprouvé, entrée bornée (`cJSON_ParseWithLength`) |
-| **SQLite** | un seul fichier, transactions ACID, suffisant pour quelques services ; chemin configurable par `DB_PATH` |
-| **libsodium** | Argon2id (`crypto_pwhash_str`), aléa cryptographique pour les jetons, comparaison en temps constant |
-| **Logique pure séparée** | `queue.c` et `ticket.c` n'utilisent ni HTTP ni SQLite : ils sont testés au terminal (`test_queue`) |
-| **Schéma intégré au binaire** | le Makefile transforme `schema.sql` en chaîne C ; le serveur ne dépend d'aucun fichier pour créer la base |
-| **Une connexion SQLite + mutex récursif** | CivetWeb traite les requêtes dans plusieurs threads ; un verrou par `Db` sérialise les opérations et permet de regrouper plusieurs appels dans une même section critique (ex. « appeler le suivant ») |
-| **Transaction `BEGIN IMMEDIATE`** pour créer un ticket | le numéro suivant (`last_number + 1`) et l'insertion sont atomiques, même entre processus ; `UNIQUE(service_id, number)` garantit en plus l'absence de doublon |
-| **Mises à jour conditionnelles** `UPDATE … WHERE status = ?` | une transition n'est appliquée que si le statut n'a pas changé entre-temps (sinon 409) |
-| **Pages statiques + JS sans framework** | pas d'étape de build ; tout texte utilisateur est affiché avec `textContent` ; CSP `default-src 'self'` |
+| **raylib** (bibliothèque C, statique dans `lib/`) | fenêtre, dessin 2D, clavier/souris, police TTF, son : tout en C, sans dépendance à installer |
+| **Interface en mode immédiat** (`ui.c`) | chaque image, les écrans redessinent les widgets à partir de l'état du programme ; pas d'arbre de widgets à synchroniser |
+| **Police DejaVu Sans** (`assets/`) | la police par défaut de raylib n'a pas les accents (é, è, à, ç, —, …) |
+| **Fichier de données texte** au lieu de SQLite | aucune bibliothèque externe ; format lisible ; même interface `db.h`, donc `service.c` et les tests n'ont pas changé |
+| **Écriture atomique + fichier verrou** | chaque modification : verrou `<fichier>.lock`, relecture, modification, écriture de `<fichier>.tmp` puis `rename` ; un crash ne laisse jamais un fichier à moitié écrit |
+| **Numéro de génération** dans l'en-tête du fichier | chaque fenêtre relit le fichier dès qu'une autre l'a modifié : plusieurs fenêtres (guichet, clients) restent synchronisées « en direct » |
+| **Mises à jour conditionnelles** (`db_ticket_set_status(from, to)`) | une transition n'est appliquée que si le statut n'a pas changé entre-temps (autre fenêtre), sinon `SQ_ERR_CONFLICT` |
+| **PBKDF2-HMAC-SHA256** (100 000 itérations, sel aléatoire de 16 octets) | hachage lent standard (RFC 8018), écrit en C et vérifié par les vecteurs de test officiels |
+| **Logique pure séparée** | `queue.c` et `ticket.c` n'utilisent ni raylib ni fichiers : ils sont testés au terminal (`test_queue`) |
 
 ## 3. Structures de données
 
-### Base SQLite (`schema.sql`)
+### Fichier de données (`DB_PATH`, `src/db.c`)
 
-* `users(id, email UNIQUE COLLATE NOCASE, password_hash, role CHECK IN ('client','service'))`
-* `services(id, owner_id UNIQUE → users, name, average_duration REAL DEFAULT 5.0, last_number)`
-* `tickets(id, service_id, client_id, number, status CHECK(...), created_at, started_at, ended_at, UNIQUE(service_id, number))`
-  * index unique partiel `one_active_ticket(client_id, service_id) WHERE status IN ('waiting','called','in_service')` : un seul ticket actif par client et par service ;
-  * index `(service_id, status, number)` pour lire la file active.
-* `sessions(token_hash PRIMARY KEY, user_id, expires_at)` : seul le SHA-256 du jeton est stocké.
+Une ligne par enregistrement, champs séparés par une tabulation, le texte
+libre en dernier :
+
+```
+SQDB 1 <génération> <prochain_id_utilisateur> <prochain_id_service> <prochain_id_ticket>
+U  <id> <rôle> <hachage>  <e-mail>
+S  <id> <id_propriétaire> <durée_moyenne> <dernier_numéro> <nom>
+T  <id> <id_service> <id_client> <numéro> <statut> <créé> <début> <fin>
+```
+
+Les contraintes de l'ancien schéma SQL sont vérifiées par `db.c` :
+
+* e-mail unique sans tenir compte de la casse, rôle `client` ou `service` ;
+* un seul service par compte service ;
+* numéros consécutifs par service (`last_number + 1`) ;
+* un seul ticket actif (*En attente*, *En cours d'appel*, *En cours de
+  traitement*) par client et par service.
 
 La position et l'attente ne sont **jamais stockées** : elles sont recalculées à
 chaque lecture à partir des tickets actifs, ce qui les garde toujours exactes.
@@ -76,12 +95,13 @@ typedef struct { int position, ahead; double wait_minutes;
                  alert_level alert; } TicketView;
 ```
 
-* La file d'un service est un **tableau dynamique de `Ticket`** chargé depuis
-  SQLite (tickets actifs triés par numéro). Les fonctions de `queue.c`
-  travaillent sur ce tableau sans supposer qu'il est trié :
+* `db.c` garde les utilisateurs, services et tickets dans trois **tableaux
+  dynamiques** (`realloc` avec doublement de capacité).
+* La file d'un service est un **tableau dynamique de `Ticket`** (tickets
+  actifs triés par numéro). Les fonctions de `queue.c` travaillent sur ce
+  tableau sans supposer qu'il est trié :
   * `queue_people_ahead` : nombre de tickets *En attente* de numéro inférieur ;
-  * `queue_next_fifo` : ticket *En attente* de plus petit numéro (les annulés
-    sont exclus par construction) ;
+  * `queue_next_fifo` : ticket *En attente* de plus petit numéro ;
   * `queue_current` : ticket *En cours d'appel* ou *En cours de traitement*
     (un seul guichet) ;
   * `queue_estimated_wait` : `N_devant × D_moyenne` ;
@@ -90,11 +110,10 @@ typedef struct { int position, ahead; double wait_minutes;
 * Les tickets *En attente* sont chaînés dans une **file FIFO en liste
   chaînée** (`WaitQueue`, `queue.c`) : c'est elle qui donne le prochain
   ticket à appeler et les positions (voir § 5).
-* `notify.c` garde le **tableau dynamique des connexions WebSocket**
-  (pointeurs vers `{connexion, utilisateur}`) et un **arbre AVL** « ticket →
-  dernière alerte envoyée », pour n'envoyer chaque alerte qu'une fois.
-* `auth.c` garde une **table fixe de 512 entrées** pour la limitation des
-  tentatives de connexion (clé e-mail+IP et clé IP).
+* L'écran client garde un **arbre AVL** « ticket → dernier niveau d'alerte
+  affiché », pour n'afficher (et ne faire sonner) chaque alerte qu'une fois.
+* `auth.c` garde une **table fixe de 128 entrées** pour la limitation des
+  tentatives de connexion par e-mail.
 
 ### Machine à états (`ticket.c`)
 
@@ -104,46 +123,39 @@ En attente ──appel──► En cours d'appel ──début──► En cours 
     └─annulation─► Annulé    └─absence─► Absent
 ```
 
-Toute autre transition est refusée côté serveur (`ticket_can_transition`,
-puis `UPDATE … WHERE status = <ancien>`), avec le code HTTP 409.
+Toute autre transition est refusée (`ticket_can_transition`, puis
+`db_ticket_set_status(id, ancien, nouveau)`), et les boutons correspondants
+sont désactivés dans l'interface.
 
-### Flux d'une mise à jour en direct
+### Flux d'une mise à jour « en direct »
 
-1. Une requête modifie la file (prise, annulation, appel, début, fin, absence).
-2. `notify_service_changed(service)` relit les tickets actifs de **ce seul
-   service** et recalcule position, attente et niveau d'alerte de chacun.
-3. Chaque client concerné reçoit `ticket_update` sur ses propres WebSockets ;
-   si son niveau d'alerte a augmenté, il reçoit aussi `alert`.
-4. Le propriétaire du service reçoit `queue_update` (file, guichet,
-   historique).
-
-Les données sont lues avec le verrou de la base, puis envoyées avec le verrou
-des connexions : les deux verrous ne sont jamais pris ensemble.
+1. Une fenêtre modifie la file (prise, annulation, appel, début, fin,
+   absence) : `db.c` écrit le fichier et incrémente la génération.
+2. Deux fois par seconde, chaque écran recharge ses données ; `db_lock()`
+   compare la génération du fichier à celle en mémoire et relit le fichier
+   s'il a changé.
+3. L'écran client recalcule position, attente et niveau d'alerte ; si le
+   niveau a augmenté (arbre AVL), il affiche le bandeau et émet un bip
+   (1, 2 ou 3 bips selon le niveau).
 
 ## 4. Sécurité et fiabilité
 
-* Mots de passe : Argon2id (coût « interactive » de libsodium), comparaison du
-  code d'activation en temps constant, vérification factice quand l'e-mail
-  n'existe pas (même temps de réponse).
-* Sessions : jeton aléatoire de 256 bits dans un cookie `HttpOnly;
-  SameSite=Strict` (+ `Secure` en production), durée 7 jours, déconnexion
-  côté serveur.
-* À chaque requête : vérification du **rôle** et de la **propriété** du
-  ticket ou du service (`service.c`).
-* CSRF : cookie `SameSite=Strict`, `Content-Type: application/json`
-  obligatoire pour les POST, CORS désactivé, contrôle de l'en-tête `Origin`
-  pour le WebSocket.
-* Entrées bornées : corps ≤ 8 Kio (413), e-mail ≤ 254, mot de passe 8–128,
-  nom de service 1–100 sans caractère de contrôle, identifiants numériques
-  stricts.
-* Limitation : 5 échecs par e-mail+IP ou 30 par IP → blocage 15 min (429).
-* SQL : uniquement des requêtes préparées.
-* Robustesse : chaque `malloc`/`realloc` et chaque code de retour SQLite est
-  vérifié ; base vide, chemin invalide, répertoire web absent ou JSON invalide
-  ne provoquent pas de plantage. Valgrind et ASan sont propres, y compris sur
-  le serveur réel (0 octet alloué à la sortie).
-* Production : HTTPS par Caddy (certificat automatique) ou par l'hébergeur,
-  conteneur non-root, sauvegarde quotidienne de la base.
+* Mots de passe : PBKDF2-HMAC-SHA256, 100 000 itérations, sel aléatoire
+  (`/dev/urandom`, `rand_s` sous Windows), format autodescriptif
+  `pbkdf2-sha256$itérations$sel$hachage` ; comparaison en temps constant ;
+  vérification factice quand l'e-mail n'existe pas (même durée).
+* Code d'activation pour créer un compte **service** (`SERVICE_ACTIVATION_CODE`),
+  comparé en temps constant ; s'il n'est pas configuré, aucun code n'est demandé.
+* À chaque action : vérification du **rôle** et de la **propriété** du
+  ticket ou du service (`service.c`), même si l'interface masque déjà le bouton.
+* Entrées bornées : e-mail ≤ 254, mot de passe 8–128, nom de service 1–100
+  sans caractère de contrôle, recherche par numéro limitée aux chiffres.
+* Limitation : 5 échecs pour un e-mail → blocage 15 min.
+* Robustesse : chaque `malloc`/`realloc` et chaque écriture de fichier est
+  vérifié ; fichier de données invalide, dossier inexistant ou journal
+  impossible à ouvrir ne provoquent pas de plantage. AddressSanitizer et
+  UBSan sont propres sur les tests unitaires **et** sur le scénario complet de
+  l'interface.
 
 ## 5. Exigences du module de programmation
 
@@ -155,10 +167,10 @@ par l'application elle-même (pas de code « de démonstration ») et testé.
 | Structure | Fichier | Rôle dans SmartQueue | Opérations (complexité) |
 |---|---|---|---|
 | **File FIFO en liste chaînée** (`WaitQueue` / `WaitNode`) | `src/queue.c` | file d'attente d'un service : tête = prochain appelé | `wq_enqueue` O(1) en queue, `wq_dequeue`/`wq_front` O(1) en tête, `wq_remove` O(n) (annulation), `wq_position` O(n), `wq_insert_sorted` O(1) si les numéros arrivent dans l'ordre |
-| **Arbre AVL** (`AvlTree` / `AvlNode`) | `src/avl.c` | dans `notify.c`, mémorise pour chaque ticket le niveau d'alerte déjà envoyé (2 devant → 1 devant → c'est votre tour) | `avl_put`, `avl_get`, `avl_remove` en O(log n) grâce aux rotations |
-| **Tableaux dynamiques** (`malloc`/`realloc`) | `src/db.c`, `src/notify.c`, `src/service.c` | résultats SQL (`Ticket *`, `Service *`), connexions WebSocket, vues des clients | ajout amorti O(1), accès O(1) |
+| **Arbre AVL** (`AvlTree` / `AvlNode`) | `src/avl.c` | dans `gui.c`, mémorise pour chaque ticket le niveau d'alerte déjà affiché (2 devant → 1 devant → c'est votre tour) | `avl_put`, `avl_get`, `avl_remove` en O(log n) grâce aux rotations |
+| **Tableaux dynamiques** (`malloc`/`realloc`) | `src/db.c`, `src/service.c` | utilisateurs, services, tickets en mémoire ; listes renvoyées aux écrans | ajout amorti O(1), accès O(1) |
 | **Buffer circulaire** | `src/fileio.c` (`journal_read_service`) | garder les 20 dernières lignes du journal d'un service en lisant le fichier une seule fois | écriture O(1), mémoire bornée |
-| **Table fixe** | `src/auth.c` | compteur d'échecs de connexion par e-mail+IP | 512 entrées, recyclage de la plus ancienne |
+| **Table fixe** | `src/auth.c` | compteur d'échecs de connexion par e-mail | 128 entrées, recyclage de la plus ancienne |
 
 ```c
 typedef struct WaitNode {           /* src/queue.c */
@@ -183,8 +195,8 @@ hauteur ≤ 15, ainsi que l'ordre et l'équilibre de chaque nœud.
 ### 5.2 Pointeurs et gestion de la mémoire
 
 * **Allocation dynamique** partout où la taille n'est pas connue :
-  `malloc`/`calloc`/`realloc`/`free` (plus de 70 lignes dans `src/`), chaque retour
-  vérifié (`NULL` → erreur 500 propre, jamais de plantage).
+  `malloc`/`calloc`/`realloc`/`free`, chaque retour vérifié (`NULL` → erreur
+  propre, jamais de plantage).
 * **Nœuds chaînés** : `wq_enqueue` alloue un `WaitNode`, `wq_dequeue`,
   `wq_remove` et `wq_free` le libèrent ; `wq_remove` utilise un **pointeur de
   pointeur** (`WaitNode **link`) pour supprimer un nœud sans cas particulier
@@ -193,36 +205,41 @@ hauteur ≤ 15, ainsi que l'ordre et l'équilibre de chaque nœud.
   sous-arbre ; `avl_free` libère en parcours postfixe.
 * **Tableau de tableaux** : `char (*lines)[SQ_JOURNAL_LINE]` alloué d'un bloc
   pour le buffer circulaire.
-* **Pointeurs de fonctions** : `api_ticket_op` reçoit `svc_start`, `svc_done`
-  ou `svc_absent` (`ticket_op`), CivetWeb appelle nos fonctions par pointeur.
+* **Pointeurs de fonctions** : `ticket_list` (`db.c`) reçoit un filtre
+  (`f_active`, `f_history`, `f_client`…) et une fonction de comparaison pour
+  `qsort` (`cmp_number`, `cmp_recent`…).
+* **Durée de vie des pointeurs** : une action dans l'interface recharge les
+  données ; l'écran copie donc ce dont il a besoin avant l'action (bug
+  d'utilisation après libération trouvé par AddressSanitizer et corrigé dans
+  `draw_counter` et `draw_services_panel`).
 * **Règles de propriété** documentées dans les en-têtes (« free() » : c'est
-  l'appelant qui libère). Résultat vérifié : **Valgrind et AddressSanitizer
-  propres, 0 octet alloué à la sortie du serveur**.
+  l'appelant qui libère).
 
 ### 5.3 Entrées / sorties sur fichiers
 
-En plus de la base SQLite (fichier `DB_PATH`), SmartQueue lit et écrit
-lui-même des fichiers (`src/fileio.c`) :
-
 | Fichier | Sens | Fonctions | Utilisation |
 |---|---|---|---|
+| **Fichier de données** `smartqueue.db` (`DB_PATH`) | lecture + écriture | `load` (`fgets`, découpage sur tabulation), `save` (`fprintf` dans `.tmp` puis `rename`), verrou `.lock` (`open(O_CREAT\|O_EXCL)`) | comptes, services, tickets ; partagé par plusieurs fenêtres |
 | **Fichier de configuration** `smartqueue.conf` (`CONFIG_PATH`) | lecture | `config_load` (`fopen`, `fgets`, analyse `CLÉ = valeur`, commentaires `#`) | lu au démarrage par `main.c` ; exemple fourni : `smartqueue.conf.example` |
-| **Journal d'activité** `smartqueue.log` (`LOG_PATH`) | écriture (ajout) | `journal_open` (`fopen "a"`), `journal_log` (`fprintf` + `fflush`, protégé par mutex), `journal_close` | chaque action : compte créé, ticket pris / appelé / commencé / terminé / absent / annulé, échec de connexion |
-| **Journal** (relecture) | lecture | `journal_read_service` (`fgets` + buffer circulaire) | panneau « Activité récente » du tableau de bord (`GET /api/services/{id}/journal`) |
-| **Export CSV** | écriture puis lecture | `csv_write_tickets` (séparateur `;`, guillemets, BOM UTF-8, protection contre l'injection de formules) dans un `tmpfile()`, relu par `fread` | bouton « Exporter CSV » (`GET /api/services/{id}/export.csv`) |
+| **Journal d'activité** `smartqueue.log` (`LOG_PATH`) | écriture (ajout) | `journal_open` (`fopen "a"`), `journal_log` (`fprintf` + `fflush`), `journal_close` | chaque action : compte créé, connexion, ticket pris / appelé / commencé / terminé / absent / annulé, export |
+| **Journal** (relecture) | lecture | `journal_read_service` (`fgets` + buffer circulaire) | panneau « Activité récente » du tableau de bord |
+| **Export CSV** | écriture | `csv_write_tickets` (séparateur `;`, guillemets, BOM UTF-8, protection contre l'injection de formules) | bouton « Exporter CSV » → `EXPORT_DIR/export_service_<id>_<date>.csv` |
+| **Police** `assets/DejaVuSans*.ttf` | lecture | `LoadFontEx` (raylib) | texte avec accents |
+| **Scénarios de test** `tests/*.txt` | lecture | `script_load` (`ui.c`) | tests automatiques de l'interface |
 | **Jeu de test** `tests/data/tickets_100.csv` | lecture | `load_dataset` (`tests/test_db.c`) | test des 100 tickets |
 
-Un fichier manquant ou illisible n'arrête jamais le serveur : configuration
-absente = valeurs par défaut, journal impossible à ouvrir = avertissement.
+Un fichier manquant ou illisible n'arrête jamais l'application : configuration
+absente = valeurs par défaut, journal impossible à ouvrir = avertissement,
+police absente = police par défaut de raylib.
 
 ### 5.4 Algorithmes de recherche
 
 | Algorithme | Fonction | Complexité | Utilisation |
 |---|---|---|---|
 | **Recherche linéaire** | `search_linear_by_id` (`src/search.c`) | O(n) | retrouver un ticket par identifiant dans un tableau non trié par id (`queue_people_ahead`, `queue_compute_view`) |
-| **Recherche dichotomique** | `search_binary_by_number` | O(log n) | tableau trié par numéro : « Rechercher un ticket » sur le tableau de bord (`svc_find_by_number`, `GET /api/services/{id}/search?number=N`) et association nœud de liste → case du tableau dans `svc_service_views` |
-| **Recherche de sous-chaîne** (insensible à la casse) | `search_contains_ci`, `search_services` | O(n·m) | barre « Rechercher un service » côté client (`GET /api/services?q=…`) |
-| **Recherche dans un arbre** | `avl_get` (`src/avl.c`) | O(log n) | niveau d'alerte déjà envoyé pour un ticket |
+| **Recherche dichotomique** | `search_binary_by_number` | O(log n) | tableau trié par numéro : « Rechercher un ticket » sur le tableau de bord (`svc_find_by_number`) et association nœud de liste → case du tableau dans `svc_service_views` |
+| **Recherche de sous-chaîne** (insensible à la casse) | `search_contains_ci`, `search_services` | O(n·m) | champ « Rechercher un service » de l'écran client |
+| **Recherche dans un arbre** | `avl_get` (`src/avl.c`) | O(log n) | niveau d'alerte déjà affiché pour un ticket |
 | **Parcours de liste** | `wq_position` | O(n) | position d'un ticket dans la file chaînée |
 
 ```c
@@ -238,64 +255,47 @@ long search_binary_by_number(const Ticket *t, size_t n, int64_t number)
 }
 ```
 
-### 5.5 Tests correspondants
+### 5.5 Tests
 
-* `tests/test_queue.c` : `test_wait_queue` (file vide, ajout, suppression en
-  tête / milieu / queue, ordre FIFO, insertion triée, construction depuis un
-  tableau non trié), `test_avl` (1 000 clés croissantes, hauteur, ordre et
-  équilibre de chaque nœud, suppression de 500 clés, ordre pseudo-aléatoire),
-  `test_search` (toutes les valeurs présentes et absentes de la dichotomie,
-  tableau vide, recherche de services).
-* `tests/test_fileio.c` : fichier de configuration (espaces, guillemets,
-  commentaires, clé inconnue, priorité des variables d'environnement,
-  fichier absent), journal (écriture, relecture filtrée, buffer circulaire,
-  message sur plusieurs lignes), export CSV (guillemets, `;`, BOM, injection).
-* `tests/e2e.py` : recherche de services, recherche par numéro (trouvé,
-  absent, invalide, accès refusé), export CSV téléchargé, journal relu,
-  fichier journal sur disque, redémarrage avec le code d'activation lu dans
-  un **fichier de configuration**.
+| Commande | Contenu | Résultat |
+|---|---|---|
+| `make unit` | `test_queue` (file chaînée, AVL, recherches, formules), `test_db` (100 tickets, 4 connexions × 25 tickets en parallèle sur le même fichier, workflow FIFO, permissions, services indépendants, persistance, chemins invalides), `test_fileio` (configuration, journal, CSV), `test_auth` (SHA-256 / HMAC / PBKDF2 contre les vecteurs FIPS 180-4, RFC 4231 et RFC 7914 ; inscription, connexion, limitation) | 1 092 vérifications, 0 échec |
+| `make guitest` | la vraie fenêtre pilotée par `tests/gui_scenario.txt` : erreurs de connexion, inscription service + client, e-mail en double, 3 tickets, appel / début / fin / absent, recherche, export CSV, journal, renommage, alerte « Vous êtes le prochain », annulation avec confirmation, blocage après 5 échecs ; captures d'écran | 182 étapes, 0 échec |
+| `make synctest` | deux fenêtres en même temps sur le même fichier : le guichet appelle, la fenêtre du client affiche « C'est votre tour » puis « Ticket terminé » | 2 × 0 échec |
+| `make asan` | tests unitaires avec AddressSanitizer + UBSan | propre |
+| GitHub Actions | compilation Linux et Windows, tests unitaires sous Linux **et sous Windows**, tests de l'interface sur écran virtuel, archives prêtes à l'emploi | à chaque `push` |
 
 ## 6. Bilan fonctionnel (exigence par exigence)
 
-Légende : ✅ validé par un test automatique.
-
-| EF | Priorité | Exigence | Mise en œuvre | Validation | État |
-|---|---|---|---|---|---|
-| EF-01 | Obligatoire | Numéro unique et consécutif par service, ajout en fin de file | `db_ticket_create` : transaction `BEGIN IMMEDIATE`, `last_number+1 RETURNING`, `UNIQUE(service_id, number)` | `test_hundred_tickets` (jeu de 100 tickets → 1..100), `test_concurrent_numbers` (4 connexions × 25), e2e : 100 tickets simultanés en HTTP (8 threads) → 2..101 sans doublon | ✅ |
-| EF-02 | Obligatoire | Appel strictement FIFO, annulés exclus | `queue_next_fifo` (plus petit numéro *En attente*) | `test_fifo` (2 et 5 annulés → 1,3,4,6…), e2e : le n°2 annulé est sauté | ✅ |
-| EF-03 | Obligatoire | Numéro, position, personnes devant, toujours exacts | recalcul à chaque lecture (`queue_compute_view`), rien n'est stocké | `test_wait_formula`, `test_fifo_workflow`, e2e (positions 1..4 puis après annulation, positions 1..101) | ✅ |
-| EF-04 | Obligatoire | Attente = N_devant × D_moyenne | `queue_estimated_wait` | `test_wait_formula` (0, 15, 10 min), e2e : 3×5 = 15 puis 2×5 = 10 | ✅ |
-| EF-05 | Obligatoire | Alerte à 2 devant, 1 devant, puis « c'est votre tour », poussée en WebSocket | `queue_alert_level` + `notify.c` (une fois par niveau) ; bandeau + son/vibration dans `client.html` | `test_alert_thresholds`, e2e : séquence reçue exactement `two_ahead, one_ahead, your_turn`, démo navigateur | ✅ |
-| EF-06 | Obligatoire | Annulation d'un ticket en attente après confirmation ; statut Annulé, sortie immédiate de la file | `svc_cancel` (seulement depuis *En attente*), `confirm()` côté page | `test_fifo_workflow`, e2e (annulation, double annulation 409, annulation après appel 409), démo navigateur | ✅ |
-| EF-07 | Obligatoire | Après chaque appel / annulation, tout est recalculé et poussé | `notify_service_changed` après chaque mutation | e2e : alerte et `queue_update` reçus après l'annulation et après chaque appel | ✅ |
-| EF-08 | Obligatoire | Appel → début → fin, transitions contrôlées côté serveur | `ticket_can_transition` + `UPDATE … WHERE status = ?` | `test_transitions` (table 6×6), `test_fifo_workflow`, e2e (fin avant début 409, absent pendant traitement 409, guichet occupé 409) | ✅ |
-| EF-09 | Important | Tableau de bord : file active, ticket au guichet, historique | `GET /api/services/{id}/queue`, `service.html` | `test_independent_services`, e2e (current n°4, historique terminé/annulé/absent), capture d'écran | ✅ |
-| EF-10 | Obligatoire | Persistance SQLite après redémarrage | `db.c`, WAL, `DB_PATH`, volume Docker `/data` | `test_persistence`, e2e : redémarrage du serveur puis vérifications, Docker : `docker restart` | ✅ |
-| EF-11 | Important | Marquer absent un client appelé, libérer le guichet | `svc_absent` (seulement depuis *En cours d'appel*) | `test_fifo_workflow`, e2e : absent puis appel suivant accepté | ✅ |
-| EF-12 | Souhaitable | D_moyenne recalculée après chaque « Terminé » à partir des durées réelles ; 5 min par défaut | `queue_new_average` = moyenne de toutes les durées `ended_at − started_at` | `test_average`, `test_fifo_workflow` (10 puis 15 min), e2e (moyenne réelle < 1 min, service B reste à 5) | ✅ |
-| EF-13 | Obligatoire | Comptes Client / Service, e-mail unique, persistants | `auth_register`, `UNIQUE COLLATE NOCASE`, code d'activation pour les services | e2e (doublon 409 insensible à la casse, code absent/faux 403), `test_persistence` | ✅ |
-| EF-14 | Obligatoire | Connexion / déconnexion, mauvais mot de passe refusé, interface par rôle | `auth_login`, sessions, redirection selon le rôle (`app.js`) | e2e (401, déconnexion côté serveur, jeton forgé, 429), démo navigateur | ✅ |
-| EF-15 | Obligatoire | Le client choisit un service avant de prendre un ticket | liste `GET /api/services`, `POST /api/services/{id}/tickets` | e2e (service inconnu 404), démo navigateur | ✅ |
-| EF-16 | Obligatoire | Files indépendantes par service | numérotation, moyenne et notifications limitées au service concerné | `test_independent_services`, e2e (service B commence à 1, moyenne et historique inchangés) | ✅ |
-
-**Toutes les exigences obligatoires, importantes et souhaitables sont
-satisfaites.** Le détail des résultats figure dans
-[`test_report.md`](test_report.md).
+| EF | Priorité | Exigence | Mise en œuvre | Validation |
+|---|---|---|---|---|
+| EF-01 | Obligatoire | Numéro unique et consécutif par service, ajout en fin de file | `db_ticket_create` sous verrou : relecture, `last_number + 1` | `test_hundred_tickets`, `test_concurrent_numbers` (4 connexions × 25 → 1..100 sans doublon), `guitest` (N° 1, 2, 3) |
+| EF-02 | Obligatoire | Appel strictement FIFO, annulés exclus | `queue_next_fifo`, `wq_front` | `test_fifo`, `guitest` |
+| EF-03 | Obligatoire | Numéro, position, personnes devant, toujours exacts | recalcul à chaque lecture (`queue_compute_view`) | `test_wait_formula`, `test_fifo_workflow`, `guitest` |
+| EF-04 | Obligatoire | Attente = N_devant × D_moyenne | `queue_estimated_wait` | `test_wait_formula`, `guitest` (2 × 5 = 10 min) |
+| EF-05 | Obligatoire | Alerte à 2 devant, 1 devant, puis « c'est votre tour » | `queue_alert_level` + AVL dans `gui.c`, bandeau + bips | `test_alert_thresholds`, `guitest`, `synctest` |
+| EF-06 | Obligatoire | Annulation d'un ticket en attente après confirmation | `svc_cancel`, bouton « Annuler le ticket » puis « Oui, annuler » | `test_fifo_workflow`, `guitest` |
+| EF-07 | Obligatoire | Après chaque appel / annulation, tout est recalculé | rechargement après chaque action et toutes les 0,5 s | `synctest` |
+| EF-08 | Obligatoire | Appel → début → fin, transitions contrôlées | `ticket_can_transition` + mise à jour conditionnelle, boutons désactivés | `test_transitions`, `guitest` |
+| EF-09 | Important | Tableau de bord : file active, ticket au guichet, historique | `draw_service` | `test_independent_services`, `guitest` |
+| EF-10 | Obligatoire | Persistance après redémarrage | fichier de données, écriture atomique | `test_persistence`, `test_register_login` |
+| EF-11 | Important | Marquer absent un client appelé, libérer le guichet | `svc_absent` | `test_fifo_workflow`, `guitest` |
+| EF-12 | Souhaitable | D_moyenne recalculée à partir des durées réelles ; 5 min par défaut | `queue_new_average` | `test_average`, `test_fifo_workflow` |
+| EF-13 | Obligatoire | Comptes Client / Service, e-mail unique, persistants | `auth_register`, code d'activation pour les services | `test_register_login`, `guitest` |
+| EF-14 | Obligatoire | Connexion / déconnexion, mauvais mot de passe refusé, interface par rôle | `auth_login`, écran selon le rôle | `test_register_login`, `guitest` |
+| EF-15 | Obligatoire | Le client choisit un service avant de prendre un ticket | liste des services + recherche | `guitest` |
+| EF-16 | Obligatoire | Files indépendantes par service | numérotation et moyenne par service | `test_independent_services` |
 
 ## 7. Limites et pistes d'évolution
 
-* Les alertes n'arrivent que si la page client est ouverte (pas de SMS,
-  e-mail ni notification push). Évolution possible : Web Push (service
-  worker) ou SMS via un prestataire.
+* Les alertes n'arrivent que si la fenêtre du client est ouverte.
 * Un seul guichet par service et un seul service par compte service.
-  Évolution : table `counters` et appel par guichet.
 * L'estimation n'inclut pas le temps restant du client au guichet (formule
   imposée par le cahier des charges).
-* SQLite et un seul processus : adapté à un petit déploiement. Pour monter
-  en charge, remplacer `db.c` par un module PostgreSQL (le reste du code ne
-  dépend que de `db.h`).
-* La limitation des tentatives de connexion est en mémoire et repart de zéro
-  au redémarrage.
-* Hébergement gratuit (Render) : disque éphémère et mise en veille après
-  ~15 min ; un disque persistant (offre payante) ou un VPS est nécessaire pour
-  une utilisation réelle.
+* Les fenêtres partagent un **fichier local** : elles doivent tourner sur la
+  même machine (ou sur un dossier partagé fiable). Le fichier entier est
+  réécrit à chaque action, ce qui convient à quelques milliers de tickets.
+* La limitation des tentatives de connexion est en mémoire, par fenêtre, et
+  repart de zéro au redémarrage.
+* Versions fournies : Windows et Linux 64 bits (bibliothèques raylib
+  fournies dans `lib/`). macOS et ARM ne sont pas pris en charge.

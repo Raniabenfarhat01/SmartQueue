@@ -8,12 +8,13 @@
 #include <string.h>
 #include <time.h>
 
+#include "compat.h"
+
 /* ------------------------------------------------------------------ */
 /* configuration file                                                 */
 
 static const char *const CONFIG_KEYS[] = {
-    "PORT", "DB_PATH", "WEB_ROOT", "LOG_PATH", "SERVICE_ACTIVATION_CODE",
-    "COOKIE_SECURE", "TRUST_PROXY", NULL
+    "DB_PATH", "LOG_PATH", "SERVICE_ACTIVATION_CODE", "EXPORT_DIR", NULL
 };
 
 static char *trim(char *s)
@@ -70,7 +71,7 @@ int config_load(const char *path)
             continue;
         }
         if (getenv(key) != NULL) continue;           /* env vars win */
-        if (setenv(key, value, 1) == 0) applied++;
+        if (sq_setenv(key, value) == 0) applied++;
     }
     fclose(f);
     return applied;
@@ -128,7 +129,7 @@ void journal_log(int64_t service_id, const char *fmt, ...)
     va_end(ap);
     for (i = 0; msg[i]; i++)                       /* one event = one line */
         if (msg[i] == '\n' || msg[i] == '\r') msg[i] = ' ';
-    localtime_r(&now, &tm);
+    sq_localtime(now, &tm);
     strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm);
 
     pthread_mutex_lock(&g_journal_lock);
@@ -205,7 +206,7 @@ static void fmt_time(char *buf, size_t cap, int64_t unix_s)
     time_t t = (time_t)unix_s;
     struct tm tm;
     if (unix_s <= 0) { buf[0] = '\0'; return; }
-    localtime_r(&t, &tm);
+    sq_localtime(t, &tm);
     strftime(buf, cap, "%Y-%m-%d %H:%M:%S", &tm);
 }
 

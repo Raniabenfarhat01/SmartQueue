@@ -2,10 +2,11 @@
 # Copy to smartqueue.conf (or point CONFIG_PATH to it). Format: KEY = value
 # Environment variables, when set, take precedence over this file.
 
-PORT = 8080
+# data file shared by every SmartQueue window
 DB_PATH = ./smartqueue.db
-WEB_ROOT = ./web
+# activity journal (empty = disabled)
 LOG_PATH = ./smartqueue.log
+# code asked when creating a *service* account (remove the line: no code)
 SERVICE_ACTIVATION_CODE = change-me
-COOKIE_SECURE = 0
-TRUST_PROXY = 0
+# folder of the CSV exports
+EXPORT_DIR = .

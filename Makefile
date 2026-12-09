@@ -1,97 +1,121 @@
-# SmartQueue Online - Makefile
-#   make            build the server (./smartqueue)
-#   make test       unit tests + end-to-end API/WebSocket test
-#   make valgrind   unit tests and the live server under Valgrind
-#   make asan       same tests built with AddressSanitizer + UBSan
-#   make docker     build the Docker image
+# SmartQueue - desktop application in C with raylib
+#   make            build the application (./smartqueue)
+#   make run        build and start it
+#   make unit       terminal tests (queue, data file, auth, file I/O)
+#   make guitest    scripted GUI scenario (opens a window, saves screenshots)
+#   make synctest   two windows on one data file (counter + client, live)
+#   make test       unit + guitest + synctest
+#   make asan       unit tests with AddressSanitizer + UBSan
+#   make valgrind   unit tests under Valgrind
+#   make windows    smartqueue.exe with mingw-w64 (cross-compile from Linux)
+#   make dist-linux / dist-windows   ready-to-run archives in dist/
+#   make clean
 
-CC       ?= gcc
-BUILD    ?= build
-OPT      ?= -O2
-SAN      ?=
-CFLAGS   = -std=c99 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -pedantic \
-           $(OPT) -g $(SAN) -Iinclude -I$(BUILD) -Ithird_party/cjson \
-           -Ithird_party/civetweb
-# Third-party code is compiled with its own flags (warnings are not ours).
-TP_CFLAGS = -std=gnu99 $(OPT) -g $(SAN) -w -DNO_SSL -DNO_CGI -DUSE_WEBSOCKET \
-           -Ithird_party/civetweb -Ithird_party/cjson
+CC      ?= gcc
+BUILD   ?= build
+OPT     ?= -O2
+SAN     ?=
+CFLAGS   = -std=c99 -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Wall -Wextra -Werror \
+           -pedantic $(OPT) -g $(SAN) -Iinclude -Ilib/include
 LDFLAGS  = $(SAN)
-LDLIBS   = -lsqlite3 -lsodium -lpthread -ldl -lm
+
+ifeq ($(OS),Windows_NT)
+    EXE      = .exe
+    BIN      = smartqueue.exe
+    GUI_LIBS = -Llib/windows -lraylib -lopengl32 -lgdi32 -lwinmm -lpthread -static -mwindows
+    LIBS     = -lpthread -static
+else
+    BIN      = smartqueue
+    GUI_LIBS = -Llib/linux -lraylib -lm -lpthread -ldl
+    LIBS     = -lm -lpthread
+endif
 
 CORE_OBJ = $(BUILD)/ticket.o $(BUILD)/queue.o $(BUILD)/search.o $(BUILD)/avl.o \
-           $(BUILD)/db.o $(BUILD)/service.o $(BUILD)/fileio.o
-APP_OBJ  = $(CORE_OBJ) $(BUILD)/auth.o $(BUILD)/notify.o $(BUILD)/routes.o \
-           $(BUILD)/main.o $(BUILD)/civetweb.o $(BUILD)/cJSON.o
-BIN      = smartqueue
-TESTS    = $(BUILD)/test_queue $(BUILD)/test_db $(BUILD)/test_fileio
+           $(BUILD)/db.o $(BUILD)/service.o $(BUILD)/fileio.o $(BUILD)/auth.o \
+           $(BUILD)/sha256.o $(BUILD)/compat.o
+GUI_OBJ  = $(BUILD)/ui.o $(BUILD)/gui.o $(BUILD)/main.o
+TESTS    = $(BUILD)/test_queue$(EXE) $(BUILD)/test_db$(EXE) $(BUILD)/test_fileio$(EXE) \
+           $(BUILD)/test_auth$(EXE)
 
-PYTHON  ?= python3
 VALGRIND = valgrind --leak-check=full --show-leak-kinds=definite,indirect \
            --errors-for-leak-kinds=definite,indirect --error-exitcode=99 -q
 
-.PHONY: all test unit e2e valgrind asan clean docker
+.PHONY: all tests-bin run unit guitest synctest test asan valgrind windows dist-linux dist-windows clean
 
 all: $(BIN)
 
-$(BIN): $(APP_OBJ)
-	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(BIN): $(CORE_OBJ) $(GUI_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $^ $(GUI_LIBS)
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-# schema.sql is embedded in the binary: no runtime dependency on the file.
-$(BUILD)/schema_sql.h: schema.sql | $(BUILD)
-	{ echo 'static const char SCHEMA_SQL[] ='; \
-	  sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$$/\\n"/' $<; \
-	  echo ';'; } > $@
-
-$(BUILD)/db.o: $(BUILD)/schema_sql.h
-
 $(BUILD)/%.o: src/%.c include/*.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(BUILD)/civetweb.o: third_party/civetweb/civetweb.c | $(BUILD)
-	$(CC) $(TP_CFLAGS) -c -o $@ $<
-
-$(BUILD)/cJSON.o: third_party/cjson/cJSON.c | $(BUILD)
-	$(CC) $(TP_CFLAGS) -c -o $@ $<
 
 $(BUILD)/test_%.o: tests/test_%.c tests/test_util.h include/*.h | $(BUILD)
 	$(CC) $(CFLAGS) -Itests -c -o $@ $<
 
-$(BUILD)/test_queue: $(BUILD)/test_queue.o $(BUILD)/ticket.o $(BUILD)/queue.o \
-                     $(BUILD)/search.o $(BUILD)/avl.o
-	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_%$(EXE): $(BUILD)/test_%.o $(CORE_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-$(BUILD)/test_db: $(BUILD)/test_db.o $(CORE_OBJ)
-	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+tests-bin: $(TESTS)
 
-$(BUILD)/test_fileio: $(BUILD)/test_fileio.o $(BUILD)/fileio.o $(BUILD)/ticket.o
-	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+run: $(BIN)
+	./$(BIN)
 
 unit: $(TESTS)
-	$(BUILD)/test_queue
-	$(BUILD)/test_db
-	$(BUILD)/test_fileio
+	$(BUILD)/test_queue$(EXE)
+	$(BUILD)/test_db$(EXE)
+	$(BUILD)/test_fileio$(EXE)
+	$(BUILD)/test_auth$(EXE)
 
-e2e: $(BIN)
-	$(PYTHON) tests/e2e.py --server ./$(BIN)
+# Drives the real window with tests/gui_scenario.txt (needs a display).
+guitest: $(BIN)
+	rm -rf $(BUILD)/guitest && mkdir -p $(BUILD)/guitest
+	DB_PATH=$(BUILD)/guitest/smartqueue.db LOG_PATH=$(BUILD)/guitest/smartqueue.log \
+	  EXPORT_DIR=$(BUILD)/guitest CONFIG_PATH=/dev/null SQ_UI_SCRIPT=tests/gui_scenario.txt \
+	  SQ_SCREENSHOT_DIR=$(BUILD)/guitest ./$(BIN)
 
-test: unit e2e
+# Two windows at the same time on one data file: the counter calls the
+# client, who must see "C'est votre tour" live (needs a display).
+SYNC_ENV = DB_PATH=$(BUILD)/synctest/smartqueue.db LOG_PATH=$(BUILD)/synctest/smartqueue.log \
+           EXPORT_DIR=$(BUILD)/synctest CONFIG_PATH=/dev/null SQ_SCREENSHOT_DIR=$(BUILD)/synctest
+synctest: $(BIN)
+	rm -rf $(BUILD)/synctest && mkdir -p $(BUILD)/synctest
+	$(SYNC_ENV) SQ_UI_SCRIPT=tests/sync_service.txt ./$(BIN) & svc=$$!; \
+	$(SYNC_ENV) SQ_UI_SCRIPT=tests/sync_client.txt ./$(BIN); cli=$$?; \
+	wait $$svc; s=$$?; echo "service window: $$s, client window: $$cli"; \
+	test $$s -eq 0 && test $$cli -eq 0
 
-valgrind: $(TESTS) $(BIN)
+test: unit guitest synctest
+
+asan:
+	$(MAKE) BUILD=build-asan OPT=-O1 \
+	  SAN="-fsanitize=address,undefined -fno-omit-frame-pointer" unit
+
+valgrind: $(TESTS)
 	$(VALGRIND) $(BUILD)/test_queue
 	$(VALGRIND) $(BUILD)/test_db
 	$(VALGRIND) $(BUILD)/test_fileio
-	$(PYTHON) tests/e2e.py --server ./$(BIN) --wrapper "$(VALGRIND)"
+	$(VALGRIND) $(BUILD)/test_auth
 
-asan:
-	$(MAKE) BUILD=build-asan BIN=smartqueue-asan OPT=-O1 \
-	  SAN="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-	  unit e2e
+# mingw-w64 with POSIX threads (raylib in lib/windows was built with it)
+WIN_CC ?= x86_64-w64-mingw32-gcc-posix
+windows:
+	$(MAKE) CC=$(WIN_CC) OS=Windows_NT BUILD=build-win all tests-bin
 
-docker:
-	docker build -t smartqueue .
+# Ready-to-run archives (what the GitHub release contains)
+DIST_FILES = assets README.md smartqueue.conf.example lib/RAYLIB_LICENSE
+dist-linux: $(BIN)
+	rm -rf dist/smartqueue-linux-x86_64 && mkdir -p dist/smartqueue-linux-x86_64
+	cp -r $(BIN) $(DIST_FILES) dist/smartqueue-linux-x86_64/
+	tar -C dist -czf dist/smartqueue-linux-x86_64.tar.gz smartqueue-linux-x86_64
+
+dist-windows: windows
+	rm -rf dist/smartqueue-windows-x86_64 && mkdir -p dist/smartqueue-windows-x86_64
+	cp -r smartqueue.exe $(DIST_FILES) dist/smartqueue-windows-x86_64/
+	cd dist && zip -qr smartqueue-windows-x86_64.zip smartqueue-windows-x86_64
 
 clean:
-	rm -rf build build-asan smartqueue smartqueue-asan
+	rm -rf build build-asan build-win dist smartqueue smartqueue.exe

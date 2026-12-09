@@ -1,36 +1,32 @@
-/* auth.c - accounts, Argon2id hashing, sessions and login throttling */
+/* auth.c - accounts, PBKDF2 password hashing and login throttling */
 #include "auth.h"
 
 #include <ctype.h>
-#include <pthread.h>
-#include <sodium.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* ------------------------------------------------------------------ */
-/* password hashing                                                   */
+#include "sha256.h"
 
-static unsigned long long g_ops;
-static size_t g_mem;
-static char g_dummy_hash[crypto_pwhash_STRBYTES];
+#define SALT_LEN 16
+#define HASH_PREFIX "pbkdf2-sha256$"
 
-typedef char hash_size_check[(SQ_HASH_LEN == crypto_pwhash_STRBYTES) ? 1 : -1];
+static uint32_t g_iterations = SQ_PBKDF2_ITER;
+static char g_dummy_hash[SQ_HASH_LEN + 1];
 
 /* ------------------------------------------------------------------ */
 /* throttling: small fixed table, oldest entry recycled               */
 
-#define THROTTLE_SLOTS 512
-#define THROTTLE_KEY   (SQ_MAX_EMAIL + 64)
+#define THROTTLE_SLOTS 128
 
 typedef struct {
-    char key[THROTTLE_KEY];
+    char key[SQ_MAX_EMAIL + 1];
     int failures;
     int64_t first_failure;
     int64_t locked_until;
 } ThrottleEntry;
 
 static ThrottleEntry g_throttle[THROTTLE_SLOTS];
-static pthread_mutex_t g_throttle_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static ThrottleEntry *throttle_find(const char *key, int create, int64_t now)
 {
@@ -50,66 +46,108 @@ static ThrottleEntry *throttle_find(const char *key, int create, int64_t now)
         if (e->first_failure < g_throttle[oldest].first_failure) oldest = i;
     }
     memset(&g_throttle[oldest], 0, sizeof(ThrottleEntry));
-    snprintf(g_throttle[oldest].key, THROTTLE_KEY, "%s", key);
+    snprintf(g_throttle[oldest].key, sizeof(g_throttle[oldest].key), "%s", key);
     g_throttle[oldest].first_failure = now;
     return &g_throttle[oldest];
 }
 
 static int throttle_locked(const char *key, int64_t now)
 {
-    ThrottleEntry *e;
-    int locked = 0;
-    pthread_mutex_lock(&g_throttle_lock);
-    e = throttle_find(key, 0, now);
-    if (e && e->locked_until > now) locked = 1;
-    pthread_mutex_unlock(&g_throttle_lock);
-    return locked;
+    ThrottleEntry *e = throttle_find(key, 0, now);
+    return e != NULL && e->locked_until > now;
 }
 
-static void throttle_fail(const char *key, int limit, int64_t now)
+static void throttle_fail(const char *key, int64_t now)
 {
-    ThrottleEntry *e;
-    pthread_mutex_lock(&g_throttle_lock);
-    e = throttle_find(key, 1, now);
+    ThrottleEntry *e = throttle_find(key, 1, now);
     if (now - e->first_failure > SQ_LOCK_SECONDS) {   /* window expired */
         e->failures = 0;
         e->first_failure = now;
     }
-    if (++e->failures >= limit) {
+    if (++e->failures >= SQ_MAX_FAILURES) {
         e->locked_until = now + SQ_LOCK_SECONDS;
         e->failures = 0;
         e->first_failure = now;
     }
-    pthread_mutex_unlock(&g_throttle_lock);
 }
 
 static void throttle_clear(const char *key)
 {
-    ThrottleEntry *e;
-    pthread_mutex_lock(&g_throttle_lock);
-    e = throttle_find(key, 0, 0);
+    ThrottleEntry *e = throttle_find(key, 0, 0);
     if (e) memset(e, 0, sizeof(*e));
-    pthread_mutex_unlock(&g_throttle_lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* password hashing                                                   */
+
+static int hash_with(const char *password, const unsigned char *salt,
+                     uint32_t iterations, char out[SQ_HASH_LEN + 1])
+{
+    unsigned char dk[SHA256_DIGEST];
+    char salt_hex[2 * SALT_LEN + 1], dk_hex[2 * SHA256_DIGEST + 1];
+    int n;
+
+    pbkdf2_sha256(password, strlen(password), salt, SALT_LEN, iterations,
+                  dk, sizeof(dk));
+    to_hex(salt, SALT_LEN, salt_hex);
+    to_hex(dk, sizeof(dk), dk_hex);
+    secure_zero(dk, sizeof(dk));
+    n = snprintf(out, SQ_HASH_LEN + 1, HASH_PREFIX "%lu$%s$%s",
+                 (unsigned long)iterations, salt_hex, dk_hex);
+    return (n > 0 && n <= SQ_HASH_LEN) ? 0 : -1;
+}
+
+int auth_hash_password(const char *password, char out[SQ_HASH_LEN + 1])
+{
+    unsigned char salt[SALT_LEN];
+    if (password == NULL || random_bytes(salt, sizeof(salt)) != 0) return -1;
+    return hash_with(password, salt, g_iterations, out);
+}
+
+int auth_check_password(const char *stored, const char *password)
+{
+    char copy[SQ_HASH_LEN + 1], again[SQ_HASH_LEN + 1];
+    unsigned char salt[SALT_LEN];
+    char *iter_s, *salt_s, *end;
+    unsigned long iter;
+    size_t salt_len = 0, len;
+    int ok;
+
+    if (stored == NULL || password == NULL) return 0;
+    len = strlen(stored);
+    if (len > SQ_HASH_LEN || strncmp(stored, HASH_PREFIX, strlen(HASH_PREFIX)) != 0)
+        return 0;
+    memcpy(copy, stored, len + 1);
+    iter_s = copy + strlen(HASH_PREFIX);
+    salt_s = strchr(iter_s, '$');
+    if (salt_s == NULL) return 0;
+    *salt_s++ = '\0';
+    end = strchr(salt_s, '$');
+    if (end == NULL) return 0;
+    *end = '\0';
+    iter = strtoul(iter_s, NULL, 10);
+    if (iter == 0 || iter > 10000000UL) return 0;
+    if (from_hex(salt_s, salt, sizeof(salt), &salt_len) != 0 || salt_len != SALT_LEN)
+        return 0;
+    if (hash_with(password, salt, (uint32_t)iter, again) != 0) return 0;
+    ok = strlen(again) == len && ct_equal(again, stored, len);
+    secure_zero(again, sizeof(again));
+    return ok;
 }
 
 /* ------------------------------------------------------------------ */
 
 int auth_init(int fast)
 {
-    if (sodium_init() < 0) return -1;
-    g_ops = fast ? crypto_pwhash_OPSLIMIT_MIN : crypto_pwhash_OPSLIMIT_INTERACTIVE;
-    g_mem = fast ? crypto_pwhash_MEMLIMIT_MIN : crypto_pwhash_MEMLIMIT_INTERACTIVE;
-    /* used to spend the same time when the e-mail does not exist */
-    if (crypto_pwhash_str_alg(g_dummy_hash, "dummy-password", 14, g_ops, g_mem,
-                              crypto_pwhash_ALG_ARGON2ID13) != 0)
-        return -1;
+    g_iterations = fast ? SQ_PBKDF2_FAST : SQ_PBKDF2_ITER;
     memset(g_throttle, 0, sizeof(g_throttle));
-    return 0;
+    /* used to spend the same time when the e-mail does not exist */
+    return auth_hash_password("dummy-password", g_dummy_hash);
 }
 
 void auth_shutdown(void)
 {
-    sodium_memzero(g_throttle, sizeof(g_throttle));
+    secure_zero(g_throttle, sizeof(g_throttle));
 }
 
 int auth_valid_email(const char *email)
@@ -152,118 +190,57 @@ sq_err auth_register(Db *db, const char *email, const char *password,
                      const char *role, const char *activation_code,
                      const char *expected_code, User *out)
 {
-    char hash[crypto_pwhash_STRBYTES];
+    char hash[SQ_HASH_LEN + 1];
     char norm[SQ_MAX_EMAIL + 1];
+    size_t elen;
     sq_err r;
-    size_t elen, clen;
 
     if (!auth_valid_email(email) || !auth_valid_password(password) || role == NULL)
         return SQ_ERR_BAD_REQUEST;
     if (strcmp(role, "client") != 0 && strcmp(role, "service") != 0)
         return SQ_ERR_BAD_REQUEST;
-    if (strcmp(role, "service") == 0) {
-        if (expected_code == NULL || expected_code[0] == '\0' ||
-            activation_code == NULL)
-            return SQ_ERR_FORBIDDEN;
+    if (strcmp(role, "service") == 0 && expected_code != NULL && expected_code[0]) {
         elen = strlen(expected_code);
-        clen = strlen(activation_code);
-        if (elen != clen ||
-            sodium_memcmp(expected_code, activation_code, elen) != 0)
+        if (activation_code == NULL || strlen(activation_code) != elen ||
+            !ct_equal(expected_code, activation_code, elen))
             return SQ_ERR_FORBIDDEN;
     }
     lower_copy(norm, sizeof(norm), email);
-    if (crypto_pwhash_str_alg(hash, password, strlen(password), g_ops, g_mem,
-                              crypto_pwhash_ALG_ARGON2ID13) != 0)
-        return SQ_ERR_INTERNAL;               /* out of memory */
+    if (auth_hash_password(password, hash) != 0) return SQ_ERR_INTERNAL;
     r = db_user_create(db, norm, hash, role, NULL);
     if (r != SQ_OK) return r;
     return db_user_by_email(db, norm, out);
 }
 
-static void token_hash_hex(const char *token, char out[SQ_TOKEN_HEX + 1])
-{
-    unsigned char digest[crypto_hash_sha256_BYTES];
-    crypto_hash_sha256(digest, (const unsigned char *)token, strlen(token));
-    sodium_bin2hex(out, SQ_TOKEN_HEX + 1, digest, sizeof(digest));
-}
-
 sq_err auth_login(Db *db, const char *email, const char *password,
-                  const char *ip, int64_t now, char token_out[SQ_TOKEN_HEX + 1],
-                  User *out)
+                  int64_t now, User *out)
 {
     char norm[SQ_MAX_EMAIL + 1];
-    char key[THROTTLE_KEY], ipkey[THROTTLE_KEY];
-    char thash[SQ_TOKEN_HEX + 1];
-    unsigned char raw[32];
     User u;
     sq_err r;
     int ok;
 
-    if (email == NULL || password == NULL || strlen(email) > SQ_MAX_EMAIL ||
-        strlen(password) > SQ_MAX_PASSWORD)
+    if (email == NULL || password == NULL || email[0] == '\0' ||
+        strlen(email) > SQ_MAX_EMAIL || strlen(password) > SQ_MAX_PASSWORD)
         return SQ_ERR_BAD_REQUEST;
-    if (ip == NULL) ip = "?";
     lower_copy(norm, sizeof(norm), email);
-    snprintf(key, sizeof(key), "%s|%.60s", norm, ip);
-    snprintf(ipkey, sizeof(ipkey), "|ip|%.60s", ip);
-    if (throttle_locked(key, now) || throttle_locked(ipkey, now))
-        return SQ_ERR_TOO_MANY;
+    if (throttle_locked(norm, now)) return SQ_ERR_TOO_MANY;
 
     r = db_user_by_email(db, norm, &u);
     if (r == SQ_OK) {
-        ok = crypto_pwhash_str_verify(u.password_hash, password, strlen(password)) == 0;
+        ok = auth_check_password(u.password_hash, password);
     } else if (r == SQ_ERR_NOT_FOUND) {
         /* same cost as a real check; result deliberately ignored */
-        ok = crypto_pwhash_str_verify(g_dummy_hash, password, strlen(password)) == 0;
+        (void)auth_check_password(g_dummy_hash, password);
         ok = 0;
     } else {
         return r;
     }
     if (!ok) {
-        throttle_fail(key, SQ_MAX_FAILURES, now);
-        throttle_fail(ipkey, SQ_MAX_IP_FAILS, now);
+        throttle_fail(norm, now);
         return SQ_ERR_UNAUTHORIZED;
     }
-    throttle_clear(key);
-
-    randombytes_buf(raw, sizeof(raw));
-    sodium_bin2hex(token_out, SQ_TOKEN_HEX + 1, raw, sizeof(raw));
-    sodium_memzero(raw, sizeof(raw));
-    token_hash_hex(token_out, thash);
-    (void)db_session_purge(db, now);
-    r = db_session_create(db, thash, u.id, now + SQ_SESSION_TTL);
-    if (r != SQ_OK) return r;
+    throttle_clear(norm);
     *out = u;
     return SQ_OK;
-}
-
-static int valid_token(const char *token)
-{
-    size_t i;
-    if (token == NULL || strlen(token) != SQ_TOKEN_HEX) return 0;
-    for (i = 0; i < SQ_TOKEN_HEX; i++)
-        if (!isxdigit((unsigned char)token[i])) return 0;
-    return 1;
-}
-
-sq_err auth_session_user(Db *db, const char *token, int64_t now, User *out)
-{
-    char thash[SQ_TOKEN_HEX + 1];
-    int64_t uid;
-    sq_err r;
-
-    if (!valid_token(token)) return SQ_ERR_UNAUTHORIZED;
-    token_hash_hex(token, thash);
-    r = db_session_user(db, thash, now, &uid);
-    if (r != SQ_OK) return r;
-    r = db_user_by_id(db, uid, out);
-    return r == SQ_ERR_NOT_FOUND ? SQ_ERR_UNAUTHORIZED : r;
-}
-
-sq_err auth_logout(Db *db, const char *token)
-{
-    char thash[SQ_TOKEN_HEX + 1];
-    if (!valid_token(token)) return SQ_OK;
-    token_hash_hex(token, thash);
-    return db_session_delete(db, thash);
 }

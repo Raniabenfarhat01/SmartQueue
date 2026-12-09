@@ -1,7 +1,11 @@
-/* db.h - SQLite persistence. Every query uses prepared statements.
- * A Db handle owns one connection and a recursive mutex, so it may be
- * shared between threads; db_lock()/db_unlock() let callers group several
- * calls into one critical section. */
+/* db.h - persistence in a plain text file (no external library).
+ * A Db handle keeps the whole data set in memory (dynamic arrays) and the
+ * file on disk is the reference: every change is written atomically
+ * (temporary file + rename) under a lock file, so several SmartQueue
+ * windows (processes) can share the same file; each handle reloads it when
+ * another one changed it. A handle also has a recursive mutex, so it may be
+ * shared between threads; db_lock()/db_unlock() group several calls into one
+ * consistent critical section. */
 #ifndef SQ_DB_H
 #define SQ_DB_H
 
@@ -32,23 +36,14 @@ Db  *db_open(const char *path);   /* NULL on failure (message on stderr) */
 void db_close(Db *db);
 void db_lock(Db *db);
 void db_unlock(Db *db);
-sq_err db_begin(Db *db);          /* BEGIN IMMEDIATE */
-sq_err db_commit(Db *db);
-void   db_rollback(Db *db);
+/* Reloads the file if another handle/process changed it. 1 if reloaded. */
+int  db_refresh(Db *db);
 
 /* users */
 sq_err db_user_create(Db *db, const char *email, const char *hash,
                       const char *role, int64_t *id_out);
 sq_err db_user_by_email(Db *db, const char *email, User *out);
 sq_err db_user_by_id(Db *db, int64_t id, User *out);
-
-/* sessions */
-sq_err db_session_create(Db *db, const char *token_hash, int64_t user_id,
-                         int64_t expires_at);
-sq_err db_session_user(Db *db, const char *token_hash, int64_t now,
-                       int64_t *user_id);
-sq_err db_session_delete(Db *db, const char *token_hash);
-sq_err db_session_purge(Db *db, int64_t now);
 
 /* services */
 sq_err db_service_create(Db *db, int64_t owner_id, const char *name,

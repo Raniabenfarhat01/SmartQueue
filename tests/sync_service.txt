@@ -1,0 +1,29 @@
+# sync_service.txt - counter window of "make synctest" (runs with sync_client.txt)
+timeout 900
+click Créer un compte
+click role-service
+click reg-email
+type guichet@sync.fr
+click reg-password
+type motdepasse-guichet
+click Créer le compte
+expect Nommez votre service
+click service-name
+type Mairie — État civil
+click Enregistrer
+expect Tableau de bord du service
+# wait for the client window to take a ticket (live reload of the data file)
+expect File d'attente (1)
+click Appeler le suivant
+expect Ticket N° 1 appelé.
+# leave the client time to see the call before serving them
+wait 90
+click Commencer
+expect Traitement du N° 1 commencé.
+wait 30
+click Terminer
+expect Ticket N° 1 terminé.
+wait 2
+shot sync_service_done
+wait 120
+quit

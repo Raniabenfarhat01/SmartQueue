@@ -1,102 +1,384 @@
-/* db.c - SQLite persistence layer (prepared statements only) */
+/* db.c - text-file persistence for users, services and tickets.
+ *
+ * File format (UTF-8, one record per line, fields separated by TAB; the
+ * free-text field is always last and never contains TAB/CR/LF):
+ *
+ *   SQDB 1 <generation> <next_user_id> <next_service_id> <next_ticket_id>
+ *   U <id> <role> <password_hash> <email>
+ *   S <id> <owner_id> <average_duration> <last_number> <name>
+ *   T <id> <service_id> <client_id> <number> <status> <created> <started> <ended>
+ *
+ * <generation> grows by one at every save: a handle compares it with the
+ * generation it loaded to know whether its in-memory copy is stale.
+ * Writers take "<file>.lock" (created exclusively), reload, apply the change,
+ * write "<file>.tmp" and rename it over the file, then drop the lock. */
 #include "db.h"
 
+#include <ctype.h>
 #include <pthread.h>
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
-#include "schema_sql.h"   /* generated from schema.sql by the Makefile */
+#include "compat.h"
+
+#define DB_MAGIC        "SQDB"
+#define DB_VERSION      1
+#define DB_LINE         1024
+#define LOCK_WAIT_MS    5000    /* give up after 5 s */
+#define LOCK_STALE_S    15      /* a lock older than this was left by a crash */
 
 struct Db {
-    sqlite3 *conn;
-    pthread_mutex_t lock;
+    char *path, *tmp_path, *lock_path;
+    pthread_mutex_t mutex;      /* recursive */
+    int depth;                  /* db_lock nesting of the owning thread */
+
+    unsigned long generation;   /* generation of the data in memory */
+    int64_t next_user, next_service, next_ticket;
+
+    User *users;       size_t n_users,    cap_users;
+    Service *services; size_t n_services, cap_services;
+    Ticket *tickets;   size_t n_tickets,  cap_tickets;
 };
 
 /* ------------------------------------------------------------------ */
-/* helpers                                                            */
+/* dynamic arrays                                                     */
 
-static void copy_text(char *dst, size_t cap, const unsigned char *src)
+/* Grows *arr (elements of `size` bytes) so that one more fits. */
+static int grow(void **arr, size_t *cap, size_t len, size_t size)
 {
-    if (cap == 0) return;
-    if (src == NULL) { dst[0] = '\0'; return; }
-    strncpy(dst, (const char *)src, cap - 1);
-    dst[cap - 1] = '\0';
+    void *tmp;
+    size_t ncap;
+    if (len < *cap) return 0;
+    ncap = *cap ? *cap * 2 : 16;
+    tmp = realloc(*arr, ncap * size);
+    if (tmp == NULL) return -1;
+    *arr = tmp;
+    *cap = ncap;
+    return 0;
 }
 
-static sq_err prepare(Db *db, const char *sql, sqlite3_stmt **st)
+static void clear_data(Db *db)
 {
-    if (sqlite3_prepare_v2(db->conn, sql, -1, st, NULL) != SQLITE_OK) {
-        fprintf(stderr, "db: prepare failed: %s\n", sqlite3_errmsg(db->conn));
-        *st = NULL;
-        return SQ_ERR_INTERNAL;
-    }
-    return SQ_OK;
+    db->n_users = db->n_services = db->n_tickets = 0;
+    db->next_user = db->next_service = db->next_ticket = 1;
+    db->generation = 0;
 }
 
-static sq_err exec_simple(Db *db, const char *sql)
+static void copy_str(char *dst, size_t cap, const char *src)
 {
-    char *err = NULL;
-    if (sqlite3_exec(db->conn, sql, NULL, NULL, &err) != SQLITE_OK) {
-        fprintf(stderr, "db: %s: %s\n", sql, err ? err : "?");
-        sqlite3_free(err);
-        return SQ_ERR_INTERNAL;
-    }
-    return SQ_OK;
-}
-
-static int is_constraint(int rc)
-{
-    return (rc & 0xff) == SQLITE_CONSTRAINT;
+    size_t i;
+    for (i = 0; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    dst[i] = '\0';
 }
 
 /* ------------------------------------------------------------------ */
-/* lifecycle                                                          */
+/* reading / writing the file                                         */
+
+/* Splits `line` on TAB in place. Returns the number of fields. */
+static int split(char *line, char **f, int max)
+{
+    int n = 0;
+    char *p = line;
+    while (n < max) {
+        f[n++] = p;
+        p = strchr(p, '\t');
+        if (p == NULL) break;
+        *p++ = '\0';
+    }
+    return n;
+}
+
+static int read_header(FILE *fp, unsigned long *gen, int64_t next[3])
+{
+    char line[DB_LINE], magic[8];
+    int version;
+    long long a = 1, b = 1, c = 1;
+    unsigned long g = 0;
+
+    if (fgets(line, sizeof(line), fp) == NULL) return -1;
+    if (sscanf(line, "%7s %d %lu %lld %lld %lld", magic, &version, &g, &a, &b, &c) != 6)
+        return -1;
+    if (strcmp(magic, DB_MAGIC) != 0 || version != DB_VERSION) return -1;
+    *gen = g;
+    if (next) { next[0] = a; next[1] = b; next[2] = c; }
+    return 0;
+}
+
+/* Generation recorded in the file, or 0 if it cannot be read. */
+static unsigned long file_generation(const Db *db)
+{
+    FILE *fp = fopen(db->path, "r");
+    unsigned long g = 0;
+    if (fp == NULL) return 0;
+    if (read_header(fp, &g, NULL) != 0) g = 0;
+    fclose(fp);
+    return g;
+}
+
+static int parse_record(Db *db, char *line)
+{
+    char *f[10];
+    int n;
+    size_t len = strlen(line);
+
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+    if (len == 0) return 0;
+    n = split(line, f, 10);
+
+    if (strcmp(f[0], "U") == 0 && n == 5) {
+        User *u;
+        if (grow((void **)&db->users, &db->cap_users, db->n_users, sizeof(User))) return -1;
+        u = &db->users[db->n_users++];
+        memset(u, 0, sizeof(*u));
+        u->id = strtoll(f[1], NULL, 10);
+        copy_str(u->role, sizeof(u->role), f[2]);
+        copy_str(u->password_hash, sizeof(u->password_hash), f[3]);
+        copy_str(u->email, sizeof(u->email), f[4]);
+    } else if (strcmp(f[0], "S") == 0 && n == 6) {
+        Service *s;
+        if (grow((void **)&db->services, &db->cap_services, db->n_services, sizeof(Service)))
+            return -1;
+        s = &db->services[db->n_services++];
+        memset(s, 0, sizeof(*s));
+        s->id = strtoll(f[1], NULL, 10);
+        s->owner_id = strtoll(f[2], NULL, 10);
+        s->average_duration = strtod(f[3], NULL);
+        s->last_number = strtoll(f[4], NULL, 10);
+        copy_str(s->name, sizeof(s->name), f[5]);
+    } else if (strcmp(f[0], "T") == 0 && n == 9) {
+        Ticket *t;
+        if (grow((void **)&db->tickets, &db->cap_tickets, db->n_tickets, sizeof(Ticket)))
+            return -1;
+        t = &db->tickets[db->n_tickets++];
+        t->id = strtoll(f[1], NULL, 10);
+        t->service_id = strtoll(f[2], NULL, 10);
+        t->client_id = strtoll(f[3], NULL, 10);
+        t->number = strtoll(f[4], NULL, 10);
+        t->status = ticket_status_parse(f[5]);
+        t->created_at = strtoll(f[6], NULL, 10);
+        t->started_at = strtoll(f[7], NULL, 10);
+        t->ended_at = strtoll(f[8], NULL, 10);
+        if (t->status == TS_INVALID) return -1;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+/* Loads the whole file into memory. A missing file = empty data set. */
+static sq_err load(Db *db)
+{
+    FILE *fp;
+    char line[DB_LINE];
+    int64_t next[3];
+    int lineno = 1;
+
+    clear_data(db);
+    fp = fopen(db->path, "r");
+    if (fp == NULL) return SQ_OK;
+    if (read_header(fp, &db->generation, next) != 0) {
+        fprintf(stderr, "db: %s is not a SmartQueue data file\n", db->path);
+        fclose(fp);
+        return SQ_ERR_INTERNAL;
+    }
+    db->next_user = next[0];
+    db->next_service = next[1];
+    db->next_ticket = next[2];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        lineno++;
+        if (parse_record(db, line) != 0) {
+            fprintf(stderr, "db: %s:%d: bad record\n", db->path, lineno);
+            fclose(fp);
+            clear_data(db);
+            return SQ_ERR_INTERNAL;
+        }
+    }
+    fclose(fp);
+    return SQ_OK;
+}
+
+/* Writes free text without TAB / CR / LF (they would break the format). */
+static void put_text(FILE *fp, const char *s)
+{
+    for (; *s; s++) fputc((*s == '\t' || *s == '\r' || *s == '\n') ? ' ' : *s, fp);
+}
+
+/* Writes everything to the temporary file, then renames it (atomic). */
+static sq_err save(Db *db)
+{
+    FILE *fp = fopen(db->tmp_path, "w");
+    size_t i;
+    int bad;
+
+    if (fp == NULL) return SQ_ERR_INTERNAL;
+    fprintf(fp, "%s %d %lu %lld %lld %lld\n", DB_MAGIC, DB_VERSION,
+            db->generation + 1, (long long)db->next_user,
+            (long long)db->next_service, (long long)db->next_ticket);
+    for (i = 0; i < db->n_users; i++) {
+        const User *u = &db->users[i];
+        fprintf(fp, "U\t%lld\t%s\t%s\t", (long long)u->id, u->role, u->password_hash);
+        put_text(fp, u->email);
+        fputc('\n', fp);
+    }
+    for (i = 0; i < db->n_services; i++) {
+        const Service *s = &db->services[i];
+        fprintf(fp, "S\t%lld\t%lld\t%.17g\t%lld\t", (long long)s->id,
+                (long long)s->owner_id, s->average_duration, (long long)s->last_number);
+        put_text(fp, s->name);
+        fputc('\n', fp);
+    }
+    for (i = 0; i < db->n_tickets; i++) {
+        const Ticket *t = &db->tickets[i];
+        fprintf(fp, "T\t%lld\t%lld\t%lld\t%lld\t%s\t%lld\t%lld\t%lld\n",
+                (long long)t->id, (long long)t->service_id, (long long)t->client_id,
+                (long long)t->number, ticket_status_str(t->status),
+                (long long)t->created_at, (long long)t->started_at,
+                (long long)t->ended_at);
+    }
+    bad = ferror(fp) != 0;
+    if (fclose(fp) != 0) bad = 1;
+    if (bad || sq_rename_replace(db->tmp_path, db->path) != 0) {
+        remove(db->tmp_path);
+        return SQ_ERR_INTERNAL;
+    }
+    db->generation++;
+    return SQ_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* locking                                                            */
+
+static sq_err file_lock(Db *db)
+{
+    int waited = 0;
+    int rc;
+    while ((rc = sq_create_exclusive(db->lock_path)) != 0) {
+        if (rc < 0) return SQ_ERR_INTERNAL;           /* folder not writable */
+        if (sq_file_age(db->lock_path) > LOCK_STALE_S) {
+            remove(db->lock_path);                    /* left by a crashed process */
+            continue;
+        }
+        if (waited >= LOCK_WAIT_MS) {
+            fprintf(stderr, "db: %s is locked\n", db->lock_path);
+            return SQ_ERR_INTERNAL;
+        }
+        sq_sleep_ms(2);
+        waited += 2;
+    }
+    return SQ_OK;
+}
+
+static void file_unlock(Db *db) { remove(db->lock_path); }
+
+void db_lock(Db *db)
+{
+    pthread_mutex_lock(&db->mutex);
+    if (db->depth++ == 0) (void)db_refresh(db);   /* outermost: see others' changes */
+}
+
+void db_unlock(Db *db)
+{
+    db->depth--;
+    pthread_mutex_unlock(&db->mutex);
+}
+
+int db_refresh(Db *db)
+{
+    int reloaded = 0;
+    unsigned long g;
+    pthread_mutex_lock(&db->mutex);
+    g = file_generation(db);
+    if (g != 0 && g != db->generation)       /* 0 = unreadable: keep our copy */
+        reloaded = load(db) == SQ_OK;
+    pthread_mutex_unlock(&db->mutex);
+    return reloaded;
+}
+
+/* Start of a change: mutex + lock file + up-to-date data. */
+static sq_err write_begin(Db *db)
+{
+    unsigned long g;
+    sq_err r;
+    db_lock(db);
+    r = file_lock(db);
+    if (r != SQ_OK) { db_unlock(db); return r; }
+    g = file_generation(db);
+    if (g != 0 && g != db->generation && load(db) != SQ_OK) {
+        file_unlock(db);
+        db_unlock(db);
+        return SQ_ERR_INTERNAL;
+    }
+    return SQ_OK;
+}
+
+/* End of a change: save on success, otherwise put memory back as on disk. */
+static sq_err write_end(Db *db, sq_err r)
+{
+    if (r == SQ_OK) r = save(db);
+    if (r != SQ_OK) (void)load(db);
+    file_unlock(db);
+    db_unlock(db);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* open / close                                                       */
+
+static char *concat(const char *a, const char *b)
+{
+    char *s = malloc(strlen(a) + strlen(b) + 1);
+    if (s) { strcpy(s, a); strcat(s, b); }
+    return s;
+}
 
 Db *db_open(const char *path)
 {
     Db *db;
     pthread_mutexattr_t attr;
-    char *err = NULL;
+    FILE *probe;
+    sq_err r;
 
-    if (path == NULL || path[0] == '\0') {
-        fprintf(stderr, "db: empty database path\n");
-        return NULL;
-    }
+    if (path == NULL || path[0] == '\0') return NULL;
     db = calloc(1, sizeof(*db));
-    if (db == NULL) {
-        fprintf(stderr, "db: out of memory\n");
-        return NULL;
-    }
-    if (pthread_mutexattr_init(&attr) != 0) { free(db); return NULL; }
+    if (db == NULL) return NULL;
+    db->path = concat(path, "");
+    db->tmp_path = concat(path, ".tmp");
+    db->lock_path = concat(path, ".lock");
+    pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    if (pthread_mutex_init(&db->lock, &attr) != 0) {
-        pthread_mutexattr_destroy(&attr);
-        free(db);
-        return NULL;
-    }
+    pthread_mutex_init(&db->mutex, &attr);
     pthread_mutexattr_destroy(&attr);
+    clear_data(db);
+    if (!db->path || !db->tmp_path || !db->lock_path) { db_close(db); return NULL; }
 
-    if (sqlite3_open_v2(path, &db->conn,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                        SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK) {
-        fprintf(stderr, "db: cannot open '%s': %s\n", path,
-                db->conn ? sqlite3_errmsg(db->conn) : "out of memory");
-        sqlite3_close(db->conn);
-        pthread_mutex_destroy(&db->lock);
-        free(db);
+    /* create the file if needed (also checks that the folder is writable) */
+    probe = fopen(path, "a");
+    if (probe == NULL) {
+        fprintf(stderr, "db: cannot open %s\n", path);
+        db_close(db);
         return NULL;
     }
-    sqlite3_busy_timeout(db->conn, 5000);
-    /* WAL is not available for in-memory databases; ignore its result. */
-    sqlite3_exec(db->conn, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
-    if (sqlite3_exec(db->conn, SCHEMA_SQL, NULL, NULL, &err) != SQLITE_OK) {
-        fprintf(stderr, "db: schema error: %s\n", err ? err : "?");
-        sqlite3_free(err);
-        sqlite3_close(db->conn);
-        pthread_mutex_destroy(&db->lock);
-        free(db);
+    fclose(probe);
+
+    pthread_mutex_lock(&db->mutex);
+    r = file_lock(db);
+    if (r == SQ_OK) {
+        probe = fopen(path, "r");
+        if (probe != NULL && fgetc(probe) != EOF) {
+            fclose(probe);
+            r = load(db);                       /* existing data */
+        } else {
+            if (probe) fclose(probe);
+            clear_data(db);
+            r = save(db);                       /* brand new file */
+        }
+        file_unlock(db);
+    }
+    pthread_mutex_unlock(&db->mutex);
+    if (r != SQ_OK) {
+        db_close(db);
         return NULL;
     }
     return db;
@@ -105,20 +387,49 @@ Db *db_open(const char *path)
 void db_close(Db *db)
 {
     if (db == NULL) return;
-    sqlite3_close(db->conn);
-    pthread_mutex_destroy(&db->lock);
+    free(db->users);
+    free(db->services);
+    free(db->tickets);
+    free(db->path);
+    free(db->tmp_path);
+    free(db->lock_path);
+    pthread_mutex_destroy(&db->mutex);
     free(db);
 }
 
-void db_lock(Db *db)   { pthread_mutex_lock(&db->lock); }
-void db_unlock(Db *db) { pthread_mutex_unlock(&db->lock); }
+/* ------------------------------------------------------------------ */
+/* lookups (callers hold the lock)                                    */
 
-sq_err db_begin(Db *db)    { return exec_simple(db, "BEGIN IMMEDIATE;"); }
-sq_err db_commit(Db *db)   { return exec_simple(db, "COMMIT;"); }
-void   db_rollback(Db *db)
+static User *find_user_email(Db *db, const char *email)
 {
-    if (!sqlite3_get_autocommit(db->conn))
-        sqlite3_exec(db->conn, "ROLLBACK;", NULL, NULL, NULL);
+    size_t i;
+    for (i = 0; i < db->n_users; i++)
+        if (strcasecmp(db->users[i].email, email) == 0) return &db->users[i];
+    return NULL;
+}
+
+static User *find_user(Db *db, int64_t id)
+{
+    size_t i;
+    for (i = 0; i < db->n_users; i++)
+        if (db->users[i].id == id) return &db->users[i];
+    return NULL;
+}
+
+static Service *find_service(Db *db, int64_t id)
+{
+    size_t i;
+    for (i = 0; i < db->n_services; i++)
+        if (db->services[i].id == id) return &db->services[i];
+    return NULL;
+}
+
+static Ticket *find_ticket(Db *db, int64_t id)
+{
+    size_t i;
+    for (i = 0; i < db->n_tickets; i++)
+        if (db->tickets[i].id == id) return &db->tickets[i];
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -127,411 +438,271 @@ void   db_rollback(Db *db)
 sq_err db_user_create(Db *db, const char *email, const char *hash,
                       const char *role, int64_t *id_out)
 {
-    sqlite3_stmt *st;
+    User *u;
     sq_err r;
-    int rc;
 
-    db_lock(db);
-    r = prepare(db, "INSERT INTO users (email, password_hash, role) "
-                    "VALUES (?, ?, ?);", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_text(st, 1, email, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, hash, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 3, role, -1, SQLITE_TRANSIENT);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_DONE) {
-            if (id_out) *id_out = sqlite3_last_insert_rowid(db->conn);
-        } else if (is_constraint(rc) ||
-                   is_constraint(sqlite3_extended_errcode(db->conn))) {
-            r = SQ_ERR_CONFLICT;
-        } else {
-            r = SQ_ERR_INTERNAL;
-        }
-        sqlite3_finalize(st);
+    if (email == NULL || hash == NULL || role == NULL) return SQ_ERR_BAD_REQUEST;
+    if (strcmp(role, "client") != 0 && strcmp(role, "service") != 0)
+        return SQ_ERR_CONFLICT;                      /* CHECK constraint */
+    r = write_begin(db);
+    if (r != SQ_OK) return r;
+    if (find_user_email(db, email) != NULL) {
+        r = SQ_ERR_CONFLICT;                         /* UNIQUE, case-insensitive */
+    } else if (grow((void **)&db->users, &db->cap_users, db->n_users, sizeof(User))) {
+        r = SQ_ERR_INTERNAL;
+    } else {
+        u = &db->users[db->n_users++];
+        memset(u, 0, sizeof(*u));
+        u->id = db->next_user++;
+        copy_str(u->email, sizeof(u->email), email);
+        copy_str(u->password_hash, sizeof(u->password_hash), hash);
+        copy_str(u->role, sizeof(u->role), role);
+        if (id_out) *id_out = u->id;
     }
-    db_unlock(db);
-    return r;
-}
-
-static sq_err user_query(Db *db, const char *sql, const char *email,
-                         int64_t id, User *out)
-{
-    sqlite3_stmt *st;
-    sq_err r;
-    int rc;
-
-    db_lock(db);
-    r = prepare(db, sql, &st);
-    if (r == SQ_OK) {
-        if (email) sqlite3_bind_text(st, 1, email, -1, SQLITE_TRANSIENT);
-        else       sqlite3_bind_int64(st, 1, id);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) {
-            out->id = sqlite3_column_int64(st, 0);
-            copy_text(out->email, sizeof(out->email), sqlite3_column_text(st, 1));
-            copy_text(out->password_hash, sizeof(out->password_hash),
-                      sqlite3_column_text(st, 2));
-            copy_text(out->role, sizeof(out->role), sqlite3_column_text(st, 3));
-        } else {
-            r = rc == SQLITE_DONE ? SQ_ERR_NOT_FOUND : SQ_ERR_INTERNAL;
-        }
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
+    return write_end(db, r);
 }
 
 sq_err db_user_by_email(Db *db, const char *email, User *out)
 {
-    return user_query(db, "SELECT id, email, password_hash, role FROM users "
-                          "WHERE email = ?;", email, 0, out);
+    User *u;
+    sq_err r = SQ_ERR_NOT_FOUND;
+    if (email == NULL) return SQ_ERR_BAD_REQUEST;
+    db_lock(db);
+    u = find_user_email(db, email);
+    if (u) { *out = *u; r = SQ_OK; }
+    db_unlock(db);
+    return r;
 }
 
 sq_err db_user_by_id(Db *db, int64_t id, User *out)
 {
-    return user_query(db, "SELECT id, email, password_hash, role FROM users "
-                          "WHERE id = ?;", NULL, id, out);
-}
-
-/* ------------------------------------------------------------------ */
-/* sessions                                                           */
-
-sq_err db_session_create(Db *db, const char *token_hash, int64_t user_id,
-                         int64_t expires_at)
-{
-    sqlite3_stmt *st;
-    sq_err r;
-
+    User *u;
+    sq_err r = SQ_ERR_NOT_FOUND;
     db_lock(db);
-    r = prepare(db, "INSERT INTO sessions (token_hash, user_id, expires_at) "
-                    "VALUES (?, ?, ?);", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_text(st, 1, token_hash, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, user_id);
-        sqlite3_bind_int64(st, 3, expires_at);
-        if (sqlite3_step(st) != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
+    u = find_user(db, id);
+    if (u) { *out = *u; r = SQ_OK; }
     db_unlock(db);
     return r;
-}
-
-sq_err db_session_user(Db *db, const char *token_hash, int64_t now,
-                       int64_t *user_id)
-{
-    sqlite3_stmt *st;
-    sq_err r;
-    int rc;
-
-    db_lock(db);
-    r = prepare(db, "SELECT user_id FROM sessions "
-                    "WHERE token_hash = ? AND expires_at > ?;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_text(st, 1, token_hash, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, now);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) *user_id = sqlite3_column_int64(st, 0);
-        else r = rc == SQLITE_DONE ? SQ_ERR_UNAUTHORIZED : SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
-}
-
-static sq_err exec_bind_text_or_int(Db *db, const char *sql,
-                                    const char *text, int64_t val)
-{
-    sqlite3_stmt *st;
-    sq_err r;
-
-    db_lock(db);
-    r = prepare(db, sql, &st);
-    if (r == SQ_OK) {
-        if (text) sqlite3_bind_text(st, 1, text, -1, SQLITE_TRANSIENT);
-        else      sqlite3_bind_int64(st, 1, val);
-        if (sqlite3_step(st) != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
-}
-
-sq_err db_session_delete(Db *db, const char *token_hash)
-{
-    return exec_bind_text_or_int(db, "DELETE FROM sessions WHERE token_hash = ?;",
-                                 token_hash, 0);
-}
-
-sq_err db_session_purge(Db *db, int64_t now)
-{
-    return exec_bind_text_or_int(db, "DELETE FROM sessions WHERE expires_at <= ?;",
-                                 NULL, now);
 }
 
 /* ------------------------------------------------------------------ */
 /* services                                                           */
 
-static void read_service(sqlite3_stmt *st, Service *s)
-{
-    s->id = sqlite3_column_int64(st, 0);
-    s->owner_id = sqlite3_column_int64(st, 1);
-    copy_text(s->name, sizeof(s->name), sqlite3_column_text(st, 2));
-    s->average_duration = sqlite3_column_double(st, 3);
-    s->last_number = sqlite3_column_int64(st, 4);
-    s->waiting = 0;
-}
-
-#define SERVICE_COLS "id, owner_id, name, average_duration, last_number"
-
 sq_err db_service_create(Db *db, int64_t owner_id, const char *name,
                          int64_t *id_out)
 {
-    sqlite3_stmt *st;
+    Service *s;
+    size_t i;
     sq_err r;
-    int rc;
 
-    db_lock(db);
-    r = prepare(db, "INSERT INTO services (owner_id, name) VALUES (?, ?);", &st);
+    if (name == NULL) return SQ_ERR_BAD_REQUEST;
+    r = write_begin(db);
+    if (r != SQ_OK) return r;
+    if (find_user(db, owner_id) == NULL) r = SQ_ERR_CONFLICT;   /* foreign key */
+    for (i = 0; r == SQ_OK && i < db->n_services; i++)
+        if (db->services[i].owner_id == owner_id) r = SQ_ERR_CONFLICT;  /* UNIQUE */
+    if (r == SQ_OK &&
+        grow((void **)&db->services, &db->cap_services, db->n_services, sizeof(Service)))
+        r = SQ_ERR_INTERNAL;
     if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, owner_id);
-        sqlite3_bind_text(st, 2, name, -1, SQLITE_TRANSIENT);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_DONE) {
-            if (id_out) *id_out = sqlite3_last_insert_rowid(db->conn);
-        } else {
-            r = is_constraint(rc) ? SQ_ERR_CONFLICT : SQ_ERR_INTERNAL;
-        }
-        sqlite3_finalize(st);
+        s = &db->services[db->n_services++];
+        memset(s, 0, sizeof(*s));
+        s->id = db->next_service++;
+        s->owner_id = owner_id;
+        copy_str(s->name, sizeof(s->name), name);
+        s->average_duration = SQ_DEFAULT_AVG;
+        s->last_number = 0;
+        if (id_out) *id_out = s->id;
     }
-    db_unlock(db);
-    return r;
+    return write_end(db, r);
 }
 
 sq_err db_service_rename(Db *db, int64_t id, const char *name)
 {
-    sqlite3_stmt *st;
+    Service *s;
     sq_err r;
-
-    db_lock(db);
-    r = prepare(db, "UPDATE services SET name = ? WHERE id = ?;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st, 2, id);
-        if (sqlite3_step(st) != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        else if (sqlite3_changes(db->conn) == 0) r = SQ_ERR_NOT_FOUND;
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
-}
-
-static sq_err service_one(Db *db, const char *sql, int64_t key, Service *out)
-{
-    sqlite3_stmt *st;
-    sq_err r;
-    int rc;
-
-    db_lock(db);
-    r = prepare(db, sql, &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, key);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) read_service(st, out);
-        else r = rc == SQLITE_DONE ? SQ_ERR_NOT_FOUND : SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
+    if (name == NULL) return SQ_ERR_BAD_REQUEST;
+    r = write_begin(db);
+    if (r != SQ_OK) return r;
+    s = find_service(db, id);
+    if (s == NULL) r = SQ_ERR_NOT_FOUND;
+    else copy_str(s->name, sizeof(s->name), name);
+    return write_end(db, r);
 }
 
 sq_err db_service_get(Db *db, int64_t id, Service *out)
 {
-    return service_one(db, "SELECT " SERVICE_COLS " FROM services WHERE id = ?;",
-                       id, out);
+    Service *s;
+    sq_err r = SQ_ERR_NOT_FOUND;
+    db_lock(db);
+    s = find_service(db, id);
+    if (s) { *out = *s; out->waiting = 0; r = SQ_OK; }
+    db_unlock(db);
+    return r;
 }
 
 sq_err db_service_by_owner(Db *db, int64_t owner_id, Service *out)
 {
-    return service_one(db, "SELECT " SERVICE_COLS " FROM services "
-                           "WHERE owner_id = ?;", owner_id, out);
+    size_t i;
+    sq_err r = SQ_ERR_NOT_FOUND;
+    db_lock(db);
+    for (i = 0; i < db->n_services; i++) {
+        if (db->services[i].owner_id == owner_id) {
+            *out = db->services[i];
+            out->waiting = 0;
+            r = SQ_OK;
+            break;
+        }
+    }
+    db_unlock(db);
+    return r;
+}
+
+static int cmp_service_name(const void *a, const void *b)
+{
+    const Service *x = a, *y = b;
+    int c = strcasecmp(x->name, y->name);
+    if (c != 0) return c;
+    return (x->id > y->id) - (x->id < y->id);
 }
 
 sq_err db_service_list(Db *db, Service **out, size_t *n)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-    Service *arr = NULL, *tmp;
-    size_t len = 0, cap = 0;
-    int rc;
+    Service *arr;
+    size_t i, k;
 
     *out = NULL;
     *n = 0;
     db_lock(db);
-    r = prepare(db, "SELECT s.id, s.owner_id, s.name, s.average_duration, "
-                    "s.last_number, (SELECT COUNT(*) FROM tickets t "
-                    "WHERE t.service_id = s.id AND t.status = 'waiting') "
-                    "FROM services s ORDER BY s.name COLLATE NOCASE, s.id;", &st);
-    if (r == SQ_OK) {
-        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-            if (len == cap) {
-                cap = cap ? cap * 2 : 8;
-                tmp = realloc(arr, cap * sizeof(*arr));
-                if (tmp == NULL) { r = SQ_ERR_INTERNAL; break; }
-                arr = tmp;
-            }
-            read_service(st, &arr[len]);
-            arr[len].waiting = (long)sqlite3_column_int64(st, 5);
-            len++;
-        }
-        if (r == SQ_OK && rc != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
+    arr = malloc((db->n_services ? db->n_services : 1) * sizeof(*arr));
+    if (arr == NULL) { db_unlock(db); return SQ_ERR_INTERNAL; }
+    for (i = 0; i < db->n_services; i++) {
+        arr[i] = db->services[i];
+        arr[i].waiting = 0;
+        for (k = 0; k < db->n_tickets; k++)
+            if (db->tickets[k].service_id == arr[i].id &&
+                db->tickets[k].status == TS_WAITING)
+                arr[i].waiting++;
     }
+    *n = db->n_services;
     db_unlock(db);
-    if (r != SQ_OK) { free(arr); return r; }
+    qsort(arr, *n, sizeof(*arr), cmp_service_name);
     *out = arr;
-    *n = len;
     return SQ_OK;
 }
 
 sq_err db_service_set_average(Db *db, int64_t id, double avg)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-
-    db_lock(db);
-    r = prepare(db, "UPDATE services SET average_duration = ? WHERE id = ?;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_double(st, 1, avg);
-        sqlite3_bind_int64(st, 2, id);
-        if (sqlite3_step(st) != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
-    db_unlock(db);
-    return r;
+    Service *s;
+    sq_err r = write_begin(db);
+    if (r != SQ_OK) return r;
+    s = find_service(db, id);
+    if (s == NULL) r = SQ_ERR_NOT_FOUND;
+    else s->average_duration = avg;
+    return write_end(db, r);
 }
 
 /* ------------------------------------------------------------------ */
 /* tickets                                                            */
 
-#define TICKET_COLS "id, service_id, client_id, number, status, created_at, " \
-                    "COALESCE(started_at, 0), COALESCE(ended_at, 0)"
-
-static void read_ticket(sqlite3_stmt *st, Ticket *t)
-{
-    t->id = sqlite3_column_int64(st, 0);
-    t->service_id = sqlite3_column_int64(st, 1);
-    t->client_id = sqlite3_column_int64(st, 2);
-    t->number = sqlite3_column_int64(st, 3);
-    t->status = ticket_status_parse((const char *)sqlite3_column_text(st, 4));
-    t->created_at = sqlite3_column_int64(st, 5);
-    t->started_at = sqlite3_column_int64(st, 6);
-    t->ended_at = sqlite3_column_int64(st, 7);
-}
-
 sq_err db_ticket_create(Db *db, int64_t service_id, int64_t client_id,
                         int64_t now, Ticket *out)
 {
-    sqlite3_stmt *st = NULL;
-    sq_err r;
-    int rc;
-    int64_t number = 0;
+    Service *s;
+    Ticket *t;
+    size_t i;
+    sq_err r = write_begin(db);
 
-    db_lock(db);
-    r = db_begin(db);
-    if (r != SQ_OK) { db_unlock(db); return r; }
-
-    /* 1. reserve the next consecutive number for this service */
-    r = prepare(db, "UPDATE services SET last_number = last_number + 1 "
-                    "WHERE id = ? RETURNING last_number;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, service_id);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) number = sqlite3_column_int64(st, 0);
-        else r = rc == SQLITE_DONE ? SQ_ERR_NOT_FOUND : SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
+    if (r != SQ_OK) return r;
+    s = find_service(db, service_id);
+    if (s == NULL) r = SQ_ERR_NOT_FOUND;
+    else if (find_user(db, client_id) == NULL) r = SQ_ERR_CONFLICT;   /* foreign key */
+    /* a client may hold only one active ticket per service */
+    for (i = 0; r == SQ_OK && i < db->n_tickets; i++) {
+        const Ticket *o = &db->tickets[i];
+        if (o->service_id == service_id && o->client_id == client_id &&
+            ticket_is_active(o->status))
+            r = SQ_ERR_CONFLICT;
     }
-
-    /* 2. append the ticket at the end of the queue */
+    if (r == SQ_OK &&
+        grow((void **)&db->tickets, &db->cap_tickets, db->n_tickets, sizeof(Ticket)))
+        r = SQ_ERR_INTERNAL;
     if (r == SQ_OK) {
-        r = prepare(db, "INSERT INTO tickets (service_id, client_id, number, "
-                        "status, created_at) VALUES (?, ?, ?, 'waiting', ?);", &st);
-        if (r == SQ_OK) {
-            sqlite3_bind_int64(st, 1, service_id);
-            sqlite3_bind_int64(st, 2, client_id);
-            sqlite3_bind_int64(st, 3, number);
-            sqlite3_bind_int64(st, 4, now);
-            rc = sqlite3_step(st);
-            if (rc != SQLITE_DONE)
-                r = is_constraint(rc) ? SQ_ERR_CONFLICT : SQ_ERR_INTERNAL;
-            else if (out) {
-                out->id = sqlite3_last_insert_rowid(db->conn);
-                out->service_id = service_id;
-                out->client_id = client_id;
-                out->number = number;
-                out->status = TS_WAITING;
-                out->created_at = now;
-                out->started_at = 0;
-                out->ended_at = 0;
-            }
-            sqlite3_finalize(st);
-        }
+        /* next consecutive number, appended at the end of the queue */
+        t = &db->tickets[db->n_tickets++];
+        memset(t, 0, sizeof(*t));
+        t->id = db->next_ticket++;
+        t->service_id = service_id;
+        t->client_id = client_id;
+        t->number = ++s->last_number;
+        t->status = TS_WAITING;
+        t->created_at = now;
+        if (out) *out = *t;
     }
-
-    if (r == SQ_OK) r = db_commit(db);
-    if (r != SQ_OK) db_rollback(db);
-    db_unlock(db);
-    return r;
+    return write_end(db, r);
 }
 
 sq_err db_ticket_get(Db *db, int64_t id, Ticket *out)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-    int rc;
-
+    Ticket *t;
+    sq_err r = SQ_ERR_NOT_FOUND;
     db_lock(db);
-    r = prepare(db, "SELECT " TICKET_COLS " FROM tickets WHERE id = ?;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, id);
-        rc = sqlite3_step(st);
-        if (rc == SQLITE_ROW) read_ticket(st, out);
-        else r = rc == SQLITE_DONE ? SQ_ERR_NOT_FOUND : SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
+    t = find_ticket(db, id);
+    if (t) { *out = *t; r = SQ_OK; }
     db_unlock(db);
     return r;
 }
 
-static sq_err ticket_list(Db *db, const char *sql, int64_t key, int limit,
+typedef int (*ticket_filter)(const Ticket *t, int64_t key);
+
+static int f_active(const Ticket *t, int64_t sid)
+{ return t->service_id == sid && ticket_is_active(t->status); }
+static int f_history(const Ticket *t, int64_t sid)
+{ return t->service_id == sid && !ticket_is_active(t->status); }
+static int f_service(const Ticket *t, int64_t sid)
+{ return t->service_id == sid; }
+static int f_client(const Ticket *t, int64_t cid)
+{ return t->client_id == cid && ticket_is_active(t->status); }
+
+static int cmp_number(const void *a, const void *b)
+{
+    const Ticket *x = a, *y = b;
+    return (x->number > y->number) - (x->number < y->number);
+}
+
+static int cmp_id(const void *a, const void *b)
+{
+    const Ticket *x = a, *y = b;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+/* most recent first: COALESCE(ended_at, created_at) DESC, id DESC */
+static int cmp_recent(const void *a, const void *b)
+{
+    const Ticket *x = a, *y = b;
+    int64_t tx = x->ended_at ? x->ended_at : x->created_at;
+    int64_t ty = y->ended_at ? y->ended_at : y->created_at;
+    if (tx != ty) return (tx < ty) - (tx > ty);
+    return (x->id < y->id) - (x->id > y->id);
+}
+
+static sq_err ticket_list(Db *db, ticket_filter keep, int64_t key,
+                          int (*cmp)(const void *, const void *), long limit,
                           Ticket **out, size_t *n)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-    Ticket *arr = NULL, *tmp;
-    size_t len = 0, cap = 0;
-    int rc;
+    Ticket *arr;
+    size_t i, len = 0;
 
     *out = NULL;
     *n = 0;
     db_lock(db);
-    r = prepare(db, sql, &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, key);
-        if (limit > 0) sqlite3_bind_int(st, 2, limit);
-        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
-            if (len == cap) {
-                cap = cap ? cap * 2 : 16;
-                tmp = realloc(arr, cap * sizeof(*arr));
-                if (tmp == NULL) { r = SQ_ERR_INTERNAL; break; }
-                arr = tmp;
-            }
-            read_ticket(st, &arr[len++]);
-        }
-        if (r == SQ_OK && rc != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
+    arr = malloc((db->n_tickets ? db->n_tickets : 1) * sizeof(*arr));
+    if (arr == NULL) { db_unlock(db); return SQ_ERR_INTERNAL; }
+    for (i = 0; i < db->n_tickets; i++)
+        if (keep(&db->tickets[i], key)) arr[len++] = db->tickets[i];
     db_unlock(db);
-    if (r != SQ_OK) { free(arr); return r; }
+    qsort(arr, len, sizeof(*arr), cmp);
+    if (limit >= 0 && len > (size_t)limit) len = (size_t)limit;
     *out = arr;
     *n = len;
     return SQ_OK;
@@ -539,82 +710,52 @@ static sq_err ticket_list(Db *db, const char *sql, int64_t key, int limit,
 
 sq_err db_tickets_active(Db *db, int64_t service_id, Ticket **out, size_t *n)
 {
-    return ticket_list(db, "SELECT " TICKET_COLS " FROM tickets "
-                           "WHERE service_id = ? AND status IN "
-                           "('waiting', 'called', 'in_service') ORDER BY number;",
-                       service_id, 0, out, n);
+    return ticket_list(db, f_active, service_id, cmp_number, -1, out, n);
 }
 
 sq_err db_tickets_history(Db *db, int64_t service_id, int limit,
                           Ticket **out, size_t *n)
 {
-    return ticket_list(db, "SELECT " TICKET_COLS " FROM tickets "
-                           "WHERE service_id = ? AND status IN "
-                           "('done', 'cancelled', 'absent') "
-                           "ORDER BY COALESCE(ended_at, created_at) DESC, id DESC "
-                           "LIMIT ?;",
-                       service_id, limit > 0 ? limit : SQ_HISTORY_LIMIT, out, n);
+    return ticket_list(db, f_history, service_id, cmp_recent, limit, out, n);
 }
 
 sq_err db_tickets_all(Db *db, int64_t service_id, Ticket **out, size_t *n)
 {
-    return ticket_list(db, "SELECT " TICKET_COLS " FROM tickets "
-                           "WHERE service_id = ? ORDER BY number;",
-                       service_id, 0, out, n);
+    return ticket_list(db, f_service, service_id, cmp_number, -1, out, n);
 }
 
 sq_err db_tickets_of_client(Db *db, int64_t client_id, Ticket **out, size_t *n)
 {
-    return ticket_list(db, "SELECT " TICKET_COLS " FROM tickets "
-                           "WHERE client_id = ? AND status IN "
-                           "('waiting', 'called', 'in_service') ORDER BY id;",
-                       client_id, 0, out, n);
+    return ticket_list(db, f_client, client_id, cmp_id, -1, out, n);
 }
 
 sq_err db_ticket_set_status(Db *db, int64_t id, ticket_status from,
                             ticket_status to, int64_t started_at,
                             int64_t ended_at)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-
-    db_lock(db);
-    r = prepare(db, "UPDATE tickets SET status = ?, "
-                    "started_at = CASE WHEN ? > 0 THEN ? ELSE started_at END, "
-                    "ended_at = CASE WHEN ? > 0 THEN ? ELSE ended_at END "
-                    "WHERE id = ? AND status = ?;", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_text(st, 1, ticket_status_str(to), -1, SQLITE_STATIC);
-        sqlite3_bind_int64(st, 2, started_at);
-        sqlite3_bind_int64(st, 3, started_at);
-        sqlite3_bind_int64(st, 4, ended_at);
-        sqlite3_bind_int64(st, 5, ended_at);
-        sqlite3_bind_int64(st, 6, id);
-        sqlite3_bind_text(st, 7, ticket_status_str(from), -1, SQLITE_STATIC);
-        if (sqlite3_step(st) != SQLITE_DONE) r = SQ_ERR_INTERNAL;
-        else if (sqlite3_changes(db->conn) == 0) r = SQ_ERR_CONFLICT;
-        sqlite3_finalize(st);
+    Ticket *t;
+    sq_err r = write_begin(db);
+    if (r != SQ_OK) return r;
+    t = find_ticket(db, id);
+    if (t == NULL || t->status != from) {
+        r = SQ_ERR_CONFLICT;          /* changed meanwhile (other window) */
+    } else {
+        t->status = to;
+        if (started_at > 0) t->started_at = started_at;
+        if (ended_at > 0) t->ended_at = ended_at;
     }
-    db_unlock(db);
-    return r;
+    return write_end(db, r);
 }
 
 sq_err db_count_done(Db *db, int64_t service_id, long *count)
 {
-    sqlite3_stmt *st;
-    sq_err r;
-
+    size_t i;
+    long c = 0;
     db_lock(db);
-    r = prepare(db, "SELECT COUNT(*) FROM tickets "
-                    "WHERE service_id = ? AND status = 'done';", &st);
-    if (r == SQ_OK) {
-        sqlite3_bind_int64(st, 1, service_id);
-        if (sqlite3_step(st) == SQLITE_ROW)
-            *count = (long)sqlite3_column_int64(st, 0);
-        else
-            r = SQ_ERR_INTERNAL;
-        sqlite3_finalize(st);
-    }
+    for (i = 0; i < db->n_tickets; i++)
+        if (db->tickets[i].service_id == service_id && db->tickets[i].status == TS_DONE)
+            c++;
     db_unlock(db);
-    return r;
+    *count = c;
+    return SQ_OK;
 }

@@ -26,29 +26,29 @@ static void test_config(void)
     char path[512];
 
     path_in_tmp(path, sizeof(path), "sq_test.conf");
-    unsetenv("PORT");
-    unsetenv("WEB_ROOT");
+    unsetenv("LOG_PATH");
+    unsetenv("EXPORT_DIR");
     unsetenv("SERVICE_ACTIVATION_CODE");
     setenv("DB_PATH", "/from/env.db", 1);            /* must win over the file */
     write_file(path,
         "# SmartQueue configuration\n"
         "\n"
-        "PORT = 9090\n"
-        "   WEB_ROOT=\"/srv/web\"   \n"
+        "LOG_PATH = /var/log/sq.log\n"
+        "   EXPORT_DIR=\"/srv/exports\"   \n"
         "SERVICE_ACTIVATION_CODE = 'secret code'\n"
         "DB_PATH = /from/file.db\n"
         "UNKNOWN_KEY = 1\n"
         "this line has no equal sign\n");
     CHECK(config_load(path) == 3);                    /* DB_PATH not applied */
-    CHECK(getenv("PORT") && strcmp(getenv("PORT"), "9090") == 0);
-    CHECK(getenv("WEB_ROOT") && strcmp(getenv("WEB_ROOT"), "/srv/web") == 0);
+    CHECK(getenv("LOG_PATH") && strcmp(getenv("LOG_PATH"), "/var/log/sq.log") == 0);
+    CHECK(getenv("EXPORT_DIR") && strcmp(getenv("EXPORT_DIR"), "/srv/exports") == 0);
     CHECK(getenv("SERVICE_ACTIVATION_CODE") &&
           strcmp(getenv("SERVICE_ACTIVATION_CODE"), "secret code") == 0);
     CHECK(strcmp(getenv("DB_PATH"), "/from/env.db") == 0);
     unlink(path);
     CHECK(config_load(path) == -1);                   /* missing file */
     CHECK(config_load(NULL) == -1 && config_load("") == -1);
-    unsetenv("PORT"); unsetenv("WEB_ROOT"); unsetenv("SERVICE_ACTIVATION_CODE");
+    unsetenv("LOG_PATH"); unsetenv("EXPORT_DIR"); unsetenv("SERVICE_ACTIVATION_CODE");
     unsetenv("DB_PATH");
 }
 

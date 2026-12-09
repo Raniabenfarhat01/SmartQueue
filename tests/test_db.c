@@ -1,4 +1,4 @@
-/* test_db.c - tests of the SQLite layer and business rules (no HTTP).
+/* test_db.c - tests of the data-file layer and business rules (no GUI).
  * Uses a temporary database file that is deleted at the end. */
 #include <math.h>
 #include <pthread.h>
@@ -16,8 +16,8 @@ static void remove_db(void)
 {
     char p[600];
     unlink(g_path);
-    snprintf(p, sizeof(p), "%s-wal", g_path); unlink(p);
-    snprintf(p, sizeof(p), "%s-shm", g_path); unlink(p);
+    snprintf(p, sizeof(p), "%s.tmp", g_path); unlink(p);
+    snprintf(p, sizeof(p), "%s.lock", g_path); unlink(p);
 }
 
 static Db *fresh_db(void)
@@ -310,7 +310,6 @@ static void test_persistence(void)
     c = make_user(db, "pc@example.test", "client");
     s = make_service(db, &a, "Poste");
     CHECK(svc_take_ticket(db, &c, s.id, 5, &ct) == SQ_OK);
-    CHECK(db_session_create(db, "abc", c.id, 100) == SQ_OK);
     db_close(db);
 
     db = db_open(g_path);
@@ -322,12 +321,6 @@ static void test_persistence(void)
     free(list);
     CHECK(svc_ticket_view(db, &c, ct.ticket.id, &ct) == SQ_OK);
     CHECK(ct.ticket.number == 1 && ct.ticket.status == TS_WAITING);
-    {
-        int64_t uid = 0;
-        CHECK(db_session_user(db, "abc", 50, &uid) == SQ_OK && uid == c.id);
-        CHECK(db_session_user(db, "abc", 100, &uid) == SQ_ERR_UNAUTHORIZED);
-        CHECK(db_session_purge(db, 200) == SQ_OK);
-    }
     CHECK(db_user_create(db, "p@example.test", "h", "client", NULL) == SQ_ERR_CONFLICT);
     CHECK(db_user_create(db, "x@example.test", "h", "admin", NULL) != SQ_OK);
     db_close(db);

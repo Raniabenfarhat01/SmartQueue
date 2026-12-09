@@ -1,0 +1,101 @@
+# Builds SmartQueue for Linux and Windows, runs the tests, and attaches
+# ready-to-run archives to a GitHub release when a tag "v*" is pushed.
+name: build
+
+on:
+  push:
+    branches: [main, raylib-port]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # older Ubuntu = older glibc, so the binary runs on more Linux systems
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install display and OpenGL for the GUI tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 \
+            libxrandr2 libxinerama1 libxcursor1 libxi6
+      - name: Build
+        run: make
+      - name: Unit tests
+        run: make unit
+      - name: GUI tests (real window on a virtual display)
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" make guitest synctest
+      - name: Package
+        run: make dist-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smartqueue-linux-x86_64
+          path: dist/smartqueue-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-screenshots
+          path: |
+            build/guitest/*.png
+            build/synctest/*.png
+          if-no-files-found: ignore
+
+  windows-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 zip
+      - name: Cross-compile smartqueue.exe and the tests
+        run: make dist-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smartqueue-windows-x86_64
+          path: dist/smartqueue-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-tests
+          path: build-win/test_*.exe
+
+  windows-test:
+    # run the unit tests on a real Windows machine
+    needs: windows-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-tests
+          path: wintests
+      - name: Unit tests
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          for t in queue db fileio auth; do
+            ./wintests/test_$t.exe || exit 1
+          done
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "SmartQueue $GITHUB_REF_NAME" \
+            --notes "Download the archive for your system, extract it and run smartqueue (Linux) or smartqueue.exe (Windows)." \
+            out/smartqueue-linux-x86_64/smartqueue-linux-x86_64.tar.gz \
+            out/smartqueue-windows-x86_64/smartqueue-windows-x86_64.zip

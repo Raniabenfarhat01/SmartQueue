@@ -1,0 +1,214 @@
+# gui_scenario.txt - end-to-end test of the real SmartQueue window.
+# Run with:  make guitest   (needs a display; starts from an empty data file)
+#
+# Commands (one per line):
+#   click LABEL            click the widget with this label / field id
+#   type TEXT              type text (UTF-8) into the focused field
+#   key ENTER|TAB|SHIFT_TAB|BACKSPACE|ESCAPE|CLEAR   (CLEAR empties the field)
+#   expect TEXT            wait until TEXT is drawn (fails after the timeout)
+#   expect_not TEXT        TEXT must not be on screen now
+#   expect_line TEXT       a drawn string is exactly TEXT (checked now)
+#   expect_not_line TEXT   no drawn string is exactly TEXT
+#   expect_no_widget LABEL no clickable widget with this label
+#   expect_disabled LABEL  the button exists and is disabled
+#   wait N                 let N frames pass
+#   timeout N              frames allowed for click / expect (default 240)
+#   shot NAME              save a screenshot NAME.png
+#   quit
+
+# ---- 1. login screen and its error messages --------------------------
+expect Fini les files d'attente
+expect Se connecter
+wait 5
+shot 01_login
+click Se connecter
+expect Veuillez saisir votre e-mail et votre mot de passe.
+click login-email
+type nobody@example.fr
+click login-password
+type mauvais-mot-de-passe
+key ENTER
+expect E-mail ou mot de passe incorrect.
+shot 02_login_error
+
+# ---- 2. service account (the counter) and its service ---------------
+click Créer un compte
+expect Créer le compte
+click role-service
+click reg-email
+type guichet@clinique.fr
+click reg-password
+type court
+click Créer le compte
+expect Le mot de passe doit contenir entre 8 et 128 caractères.
+click reg-password
+type -mais-solide-42
+click reg-password:eye
+wait 3
+shot 03_register
+click Créer le compte
+expect Nommez votre service
+expect_disabled Enregistrer
+click service-name
+type Clinique — Consultations
+wait 2
+shot 04_service_setup
+click Enregistrer
+expect Tableau de bord du service
+expect Clinique — Consultations
+expect Personne en attente.
+expect_disabled Appeler le suivant
+click Déconnexion
+expect Se connecter
+
+# ---- 3. three clients take a ticket (FIFO numbers 1, 2, 3) ----------
+click Créer un compte
+click role-client
+click reg-email
+key CLEAR
+type alice@exemple.fr
+click reg-password
+type motdepasse-alice
+click Créer le compte
+expect Bonjour !
+expect Vous n'avez aucun ticket en cours.
+expect 0 en attente
+click Prendre un ticket##Clinique — Consultations
+expect Ticket N° 1 pris pour Clinique — Consultations.
+expect Votre numéro
+expect Déjà en file
+expect Vous êtes le prochain !
+expect_no_widget Prendre un ticket##Clinique — Consultations
+wait 2
+shot 05_client_ticket
+click Déconnexion
+
+# an e-mail can only be used once (case-insensitive)
+click Créer un compte
+click reg-email
+key CLEAR
+type ALICE@exemple.fr
+click reg-password
+type autre-mot-de-passe
+click Créer le compte
+expect Cet e-mail est déjà utilisé.
+click reg-email
+key CLEAR
+type bruno@exemple.fr
+click Créer le compte
+expect Bonjour !
+expect 1 en attente
+click Prendre un ticket##Clinique — Consultations
+expect Ticket N° 2 pris pour Clinique — Consultations.
+click Déconnexion
+
+click Créer un compte
+click reg-email
+key CLEAR
+type chloe@exemple.fr
+click reg-password
+type motdepasse-chloe
+click Créer le compte
+click Prendre un ticket##Clinique — Consultations
+expect Ticket N° 3 pris pour Clinique — Consultations.
+expect Plus que 2 personnes devant vous
+expect Devant vous
+expect_line 10 min
+wait 2
+shot 06_client_alert
+click Déconnexion
+
+# ---- 4. counter workflow: call, start, done, absent -----------------
+click login-email
+key CLEAR
+type guichet@clinique.fr
+key TAB
+type court-mais-solide-42
+key ENTER
+expect File d'attente (3)
+click Appeler le suivant
+expect Ticket N° 1 appelé.
+expect En cours d'appel
+expect_disabled Terminer
+expect_disabled Appeler le suivant
+click Commencer
+expect Traitement du N° 1 commencé.
+click Terminer
+expect Ticket N° 1 terminé.
+click Appeler le suivant
+expect Ticket N° 2 appelé.
+click Absent
+expect Ticket N° 2 marqué absent.
+expect File d'attente (1)
+click find-number
+type 3
+click Chercher
+expect N° 3 : En attente, position 1
+click find-number
+key CLEAR
+type 99
+key ENTER
+expect Aucun ticket N° 99.
+click Exporter CSV
+expect ticket(s) exporté(s)
+expect appel du ticket N° 2
+expect ticket N° 1 terminé
+wait 2
+shot 07_service_dashboard
+expect_line Terminé
+click Absents
+wait 2
+expect_line Absent
+expect_not_line Terminé
+click Tous
+click Renommer
+click service-name
+key CLEAR
+type Clinique Centrale
+click Enregistrer
+expect Service renommé.
+expect Clinique Centrale
+click Déconnexion
+
+# ---- 5. the last client is now next, then cancels --------------------
+click login-email
+key CLEAR
+type chloe@exemple.fr
+click login-password
+type motdepasse-chloe
+key ENTER
+expect Vous êtes le prochain !
+expect Clinique Centrale
+wait 2
+shot 08_client_next
+click Annuler le ticket##Clinique Centrale
+expect Annuler ce ticket ?
+click Oui, annuler##Clinique Centrale
+expect Ticket annulé.
+expect Retirer
+click Retirer##Clinique Centrale#3
+expect Vous n'avez aucun ticket en cours.
+click Déconnexion
+
+# ---- 6. login throttling after 5 wrong passwords ---------------------
+click login-email
+key CLEAR
+type bruno@exemple.fr
+click login-password
+key CLEAR
+type faux-mot-de-passe
+key ENTER
+expect E-mail ou mot de passe incorrect.
+key ENTER
+wait 2
+key ENTER
+wait 2
+key ENTER
+wait 2
+key ENTER
+wait 2
+key ENTER
+expect Trop de tentatives : réessayez dans 15 minutes.
+wait 2
+shot 09_throttled
+quit

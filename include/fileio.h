@@ -1,4 +1,4 @@
-/* fileio.h - file input/output done by SmartQueue itself (besides SQLite):
+/* fileio.h - file input/output besides the data file (db.c):
  *   - config file   (read)          : KEY = value lines
  *   - journal       (write + read)  : append-only activity log
  *   - CSV export    (write)         : ticket history of a service */
@@ -12,7 +12,7 @@
 #define SQ_JOURNAL_LINE 512     /* max bytes kept per journal line */
 #define SQ_JOURNAL_RECENT 20    /* lines returned to the dashboard */
 
-/* Reads `path` and sets the known keys (PORT, DB_PATH, ...) as environment
+/* Reads `path` and sets the known keys (DB_PATH, LOG_PATH, ...) as environment
  * variables, without overriding variables that are already set.
  * Returns the number of settings applied, or -1 if the file can't be read. */
 int config_load(const char *path);

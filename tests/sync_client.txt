@@ -1,0 +1,24 @@
+# sync_client.txt - client window of "make synctest" (runs with sync_service.txt)
+timeout 900
+click Créer un compte
+click role-client
+click reg-email
+type usager@sync.fr
+click reg-password
+type motdepasse-usager
+click Créer le compte
+expect Bonjour !
+# the service is created in the other window: it appears here by itself
+click Prendre un ticket##Mairie — État civil
+expect Ticket N° 1 pris pour Mairie — État civil.
+expect Vous êtes le prochain !
+# the counter calls N° 1 in the other window
+expect C'est votre tour ! N° 1
+expect C'est votre tour ! Présentez-vous au guichet
+wait 2
+shot sync_client_called
+expect Vous êtes au guichet
+expect Ticket terminé. Merci de votre visite !
+wait 2
+shot sync_client_done
+quit
